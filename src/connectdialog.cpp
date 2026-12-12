@@ -1,5 +1,6 @@
 #include "connectdialog.h"
 
+#include <QCheckBox>
 #include <QComboBox>
 #include <QDialogButtonBox>
 #include <QFormLayout>
@@ -25,9 +26,20 @@ ConnectDialog::ConnectDialog(const AppSettings &settings,
   if (idx >= 0)
     m_avatar->setCurrentIndex(idx);
 
+  m_tls = new QCheckBox(tr("Use TLS (SSL)"));
+  m_tls->setChecked(settings.useTls);
+  connect(m_tls, &QCheckBox::toggled, this, [this](bool on) {
+    // Swap the well-known default ports; leave custom ports alone.
+    if (on && m_port->value() == 6667)
+      m_port->setValue(6697);
+    else if (!on && m_port->value() == 6697)
+      m_port->setValue(6667);
+  });
+
   auto *form = new QFormLayout;
   form->addRow(tr("Server"), m_server);
   form->addRow(tr("Port"), m_port);
+  form->addRow(QString(), m_tls);
   form->addRow(tr("Chat room"), m_channel);
   form->addRow(tr("Nickname"), m_nick);
   form->addRow(tr("Character"), m_avatar);
@@ -49,5 +61,6 @@ AppSettings ConnectDialog::resultSettings() const {
   s.channel = m_channel->text().trimmed();
   s.nick = m_nick->text().trimmed();
   s.avatarName = m_avatar->currentText();
+  s.useTls = m_tls->isChecked();
   return s;
 }

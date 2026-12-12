@@ -11,12 +11,14 @@ PageView::PageView(QWidget *parent) : QWidget(parent) {
 }
 
 QSize PageView::computeCell(int viewportWidth) const {
-  // Fit the preview to the scroll area, 3-4 per row.
+  // Original: panels are square (SetPanelsWide sets height = width) and
+  // default to 2 per row (CUnitPanelPage::m_panelsPerRow = 2), separated
+  // by the 144-unit interstice.
   const int avail = qMax(120, viewportWidth - 8);
-  const int cols = qBound(2, avail / 220, 4);
+  const int cols = avail < 440 ? 1 : 2;
   m_columns = cols;
   const int cellW = qMax(150, (avail - 8 - (cols - 1) * m_gap) / cols);
-  return QSize(cellW, int(cellW * 0.78));
+  return QSize(cellW, cellW);
 }
 
 QSize PageView::targetCell() const {
@@ -31,6 +33,7 @@ void PageView::reflowForWidth(int viewportWidth) {
   // Uniform grid: re-layout every existing panel at the new size.
   for (int i = 0; i < m_panels.size(); ++i) {
     m_panels[i].size = m_cell;
+    m_panels[i].establishing = i == 0;
     m_panels[i].layout();
     m_rendered[i] = m_panels[i].render();
   }
@@ -151,6 +154,8 @@ void PageView::addPanel(const ComicPanel &panel) {
 
   ComicPanel copy = panel;
   copy.size = m_cell;
+  // Establishing(): first panel(s) don't zoom bodies in.
+  copy.establishing = m_panels.isEmpty();
   copy.layout();
   m_panels.append(copy);
   m_rendered.append(copy.render());
@@ -164,6 +169,7 @@ void PageView::replaceLastPanel(const ComicPanel &panel) {
   }
   ComicPanel copy = panel;
   copy.size = m_cell;
+  copy.establishing = m_panels.size() <= 1;
   copy.layout();
   m_panels.last() = copy;
   m_rendered.last() = copy.render();

@@ -1,5 +1,6 @@
 #include "ircclient.h"
 
+#include <QNetworkProxy>
 #include <QRegularExpression>
 
 #include <QtMath>
@@ -21,7 +22,10 @@ namespace {
     return i + 1; // happy..laugh
   }
 
-  char toByte(int v) { return char('0' + qBound(0, v, 9)); }
+  // IndexToByte() in the original: plain +'0', so gesture indices 10..17
+  // go out as ':'..'A'. Clamping to 9 would silently turn wave/point
+  // gestures into neutral.
+  char toByte(int v) { return char('0' + qBound(0, v, 17)); }
   bool hasPrefix(const QString &s, const char *p) {
     return s.startsWith(QLatin1String(p), Qt::CaseInsensitive);
   }
@@ -37,24 +41,65 @@ namespace {
 } // namespace
 
 IrcClient::IrcClient(QObject *parent) : QObject(parent) {
+  m_socket.setProxy(QNetworkProxy::NoProxy); // IRC is a direct connection
   connect(&m_socket, &QTcpSocket::connected, this, &IrcClient::onConnected);
   connect(&m_socket, &QTcpSocket::disconnected, this,
           &IrcClient::onDisconnected);
   connect(&m_socket, &QTcpSocket::readyRead, this, &IrcClient::onReadyRead);
   connect(&m_socket, &QAbstractSocket::errorOccurred, this,
           &IrcClient::onError);
+  connect(&m_socket, &QSslSocket::encrypted, this, [this] {
+    m_tlsReady = true;
+    onConnected();
+  });
+  connect(&m_socket, &QSslSocket::sslErrors, this,
+          [this](const QList<QSslError> &errors) {
+            QStringList msgs;
+            for (const QSslError &e : errors)
+              msgs.append(e.errorString());
+            // Never silently accept a bad certificate.
+            emit connectionError(tr("TLS certificate error: %1")
+                                     .arg(msgs.join(QStringLiteral("; "))));
+            m_sslFailed = true;
+            m_socket.abort();
+          });
+}
+
+IrcClient::~IrcClient() {
+  // Socket member is declared before the QString members, so it is
+  // destroyed after them; without this, its disconnected() signal fires
+  // into onDisconnected() touching already-freed strings.
+  disconnect(&m_socket, nullptr, this, nullptr);
+  m_socket.abort();
 }
 
 void IrcClient::connectToHost(const QString &host, quint16 port,
                               const QString &nick, const QString &user,
-                              const QString &realName) {
+                              const QString &realName, bool useTls) {
+  m_socket.abort();
   m_nick = nick;
   m_user = user.isEmpty() ? nick : user;
   m_realName = realName.isEmpty() ? nick : realName;
   m_registered = false;
+  m_useTls = useTls;
+  m_tlsReady = !useTls;
+  m_nickRetries = 0;
+  m_sslFailed = false;
   m_channel.clear();
   m_buffer.clear();
-  m_socket.connectToHost(host, port);
+  m_comicUsers.clear();
+  m_profileWanted.clear();
+  if (useTls) {
+    if (!QSslSocket::supportsSsl()) {
+      emit connectionError(
+          tr("TLS requested but no SSL backend is available"));
+      return;
+    }
+    m_socket.setPeerVerifyMode(QSslSocket::VerifyPeer);
+    m_socket.connectToHostEncrypted(host, port);
+  } else {
+    m_socket.connectToHost(host, port);
+  }
 }
 
 void IrcClient::disconnectFromHost() {
@@ -86,7 +131,17 @@ void IrcClient::partChannel(const QString &channel, const QString &msg) {
 }
 
 void IrcClient::sendPrivmsg(const QString &target, const QString &text) {
-  writeLine(QStringLiteral("PRIVMSG %1 :%2").arg(target, text));
+  // Original split long messages at the server's max length instead of
+  // letting the server truncate them (ircproto.cpp bChatSendToTarget).
+  QString rest = text;
+  while (rest.size() > 400) {
+    int cut = rest.lastIndexOf(QLatin1Char(' '), 400);
+    if (cut < 200)
+      cut = 400;
+    writeLine(QStringLiteral("PRIVMSG %1 :%2").arg(target, rest.left(cut)));
+    rest = rest.mid(cut).trimmed();
+  }
+  writeLine(QStringLiteral("PRIVMSG %1 :%2").arg(target, rest));
 }
 
 void IrcClient::sendAction(const QString &target, const QString &text) {
@@ -124,17 +179,25 @@ void IrcClient::announceBackdrop(const QString &channel,
 void IrcClient::sendComicMessage(const QString &target, const QString &text,
                                  ComicMode mode, const QStringList &talkTos) {
   const QString header = buildAnnotations(mode, talkTos);
-  if (mode == ComicMode::Action) {
-    writeLine(QStringLiteral("PRIVMSG %1 :%2").arg(target, header) +
-              QStringLiteral("\x01"
-                             "ACTION %1\x01")
-                  .arg(text));
-  } else {
-    writeLine(QStringLiteral("PRIVMSG %1 :%2%3").arg(target, header, text));
+  // In comic view the original sent the annotation header + plain text for
+  // every mode, action included (M5); the CTCP ACTION envelope is only the
+  // non-comics encoding (ProcessNonComicsMsg, protsupp.cpp).
+  QString rest = text;
+  while (rest.size() > 400) {
+    int cut = rest.lastIndexOf(QLatin1Char(' '), 400);
+    if (cut < 200)
+      cut = 400;
+    writeLine(QStringLiteral("PRIVMSG %1 :%2%3")
+                  .arg(target, header, rest.left(cut)));
+    rest = rest.mid(cut).trimmed();
   }
+  writeLine(QStringLiteral("PRIVMSG %1 :%2%3").arg(target, header, rest));
 }
 
 void IrcClient::requestProfile(const QString &nick) {
+  // Remember we asked: original only displayed # HeresInfo it requested
+  // (RF_PROFILE check in ProcessComment, protsupp.cpp).
+  m_profileWanted.insert(nick.toLower());
   sendPrivmsg(nick, QStringLiteral("# GetInfo"));
 }
 
@@ -162,6 +225,8 @@ void IrcClient::requestIdentity(const QString &nick) {
 }
 
 void IrcClient::onConnected() {
+  if (m_useTls && !m_tlsReady)
+    return; // wait for QSslSocket::encrypted
   writeLine(QStringLiteral("NICK %1").arg(m_nick));
   writeLine(QStringLiteral("USER %1 0 * :%2").arg(m_user, m_realName));
   emit connected();
@@ -169,11 +234,14 @@ void IrcClient::onConnected() {
 
 void IrcClient::onDisconnected() {
   m_registered = false;
+  m_tlsReady = !m_useTls;
   m_channel.clear();
   emit disconnected();
 }
 
 void IrcClient::onError(QAbstractSocket::SocketError) {
+  if (m_sslFailed)
+    return; // certificate error already reported; don't overwrite it
   emit connectionError(m_socket.errorString());
 }
 
@@ -284,6 +352,29 @@ void IrcClient::processLine(const QString &line) {
     if (nick.compare(m_nick, Qt::CaseInsensitive) == 0)
       m_nick = neu;
     emit nickChanged(nick, neu);
+  } else if (command == QLatin1String("KICK")) {
+    emit userKicked(args.value(0), args.value(1), nick, trailing);
+    if (args.value(1).compare(m_nick, Qt::CaseInsensitive) == 0)
+      m_channel.clear();
+  } else if (command == QLatin1String("MODE")) {
+    const QString target = args.value(0);
+    const QString modes = args.value(1);
+    if (target.startsWith(QLatin1Char('#')) ||
+        target.startsWith(QLatin1Char('&'))) {
+      bool added = true;
+      int argi = 2;
+      static const QString kUserModes = QStringLiteral("qaohv");
+      static const QString kArgModes = QStringLiteral("beIqahovlk");
+      for (QChar c : modes) {
+        if (c == QLatin1Char('+')) { added = true; continue; }
+        if (c == QLatin1Char('-')) { added = false; continue; }
+        if (kUserModes.contains(c) && argi < args.size())
+          emit userModeChanged(target, args.at(argi), c, added);
+        if (kArgModes.contains(c) && (added || c != QLatin1Char('l')))
+          ++argi;
+      }
+      emit channelModeChanged(target, modes);
+    }
   } else if (command == QLatin1String("TOPIC")) {
     emit topicChanged(args.value(0), trailing);
   } else {
@@ -307,10 +398,10 @@ void IrcClient::handleNumeric(int code, const QString &,
     break;
   case 353: { // RPL_NAMREPLY
     const QString ch = args.value(2);
-    QStringList nicks = trailing.split(QLatin1Char(' '), Qt::SkipEmptyParts);
-    for (QString &n : nicks)
-      n = stripNickStatus(n);
-    m_namesAccum[ch].append(nicks);
+    // Keep @/+ status prefixes; the room needs them for op/voice state
+    // (and backdrop sync is only honoured from operators).
+    m_namesAccum[ch].append(
+        trailing.split(QLatin1Char(' '), Qt::SkipEmptyParts));
     break;
   }
   case 366: { // RPL_ENDOFNAMES
@@ -325,8 +416,16 @@ void IrcClient::handleNumeric(int code, const QString &,
     emit serverMessage(trailing);
     break;
   case 433:
-    emit connectionError(tr("Nickname already in use"));
-    emit serverMessage(trailing);
+  case 432: // nickname in use / erroneous: original prompted for a new nick
+    if (!m_registered && m_nickRetries < 5) {
+      ++m_nickRetries;
+      m_nick += QLatin1Char('_');
+      writeLine(QStringLiteral("NICK %1").arg(m_nick));
+      emit serverMessage(tr("Nickname taken, trying %1").arg(m_nick));
+    } else {
+      emit connectionError(tr("Nickname already in use"));
+      emit serverMessage(trailing);
+    }
     break;
   case 311: // RPL_WHOISUSER: <nick> <user> <host> * :<real name>
     emit identityInfo(args.value(1), trailing);
@@ -359,7 +458,19 @@ void IrcClient::handlePrivmsg(const QString &nick, const QString &target,
       const int dot = n.indexOf(QLatin1Char('.'));
       if (dot > 0)
         n = n.left(dot);
+      const bool isChannel = target.startsWith(QLatin1Char('#')) ||
+                             target.startsWith(QLatin1Char('&'));
+      const bool known = m_comicUsers.contains(nick.toLower());
+      m_comicUsers.insert(nick.toLower());
       emit appearsAs(nick, n);
+      // Original: on first seeing a comic user announce on the channel,
+      // answer privately with our own character so they can draw us
+      // (ProcessComment in protsupp.cpp). Without this, anyone who joins
+      // after us never learns our avatar.
+      if (isChannel && !known &&
+          nick.compare(m_nick, Qt::CaseInsensitive) != 0 &&
+          !m_selfAvatar.isEmpty())
+        appearAs(nick, m_selfAvatar);
       return;
     }
     if (hasPrefix(body, " BDrop: ")) {
@@ -373,7 +484,8 @@ void IrcClient::handlePrivmsg(const QString &nick, const QString &target,
       return;
     }
     if (hasPrefix(body, " HeresInfo: ")) {
-      emit heresInfo(nick, body.mid(12).trimmed());
+      if (m_profileWanted.remove(nick.toLower()))
+        emit heresInfo(nick, body.mid(12).trimmed());
       return;
     }
     if (hasPrefix(body, " GetInfo")) {
@@ -409,6 +521,15 @@ void IrcClient::handlePrivmsg(const QString &nick, const QString &target,
       emit heresInfo(nick, ctcp);
       return;
     }
+    if (ctcp.compare(QLatin1String("VERSION"), Qt::CaseInsensitive) == 0) {
+      writeLine(QStringLiteral("NOTICE %1 :\x01VERSION ComicChatNG\x01")
+                    .arg(nick));
+      return;
+    }
+    if (ctcp.startsWith(QLatin1String("PING"), Qt::CaseInsensitive)) {
+      writeLine(QStringLiteral("NOTICE %1 :\x01%2\x01").arg(nick, ctcp));
+      return;
+    }
     // Ignore other CTCP
     return;
   }
@@ -427,8 +548,15 @@ void IrcClient::handlePrivmsg(const QString &nick, const QString &target,
     return;
   }
 
-  // The "M" annotation byte tells us the balloon kind even when the peer did
-  // not use a separate CTCP envelope.
+  const bool isChannel = target.startsWith(QLatin1Char('#')) ||
+                         target.startsWith(QLatin1Char('&'));
+  // A private message is a whisper whatever its M byte claims; original
+  // forced BM_WHISPER for private messages ("anti-hacker line",
+  // ProcessSay in protsupp.cpp).
+  if (!isChannel || annoMode == static_cast<int>(ComicMode::Whisper)) {
+    emit whisper(target, nick, text);
+    return;
+  }
   if (annoMode == static_cast<int>(ComicMode::Action)) {
     emit action(target, nick, text);
     return;
@@ -437,11 +565,6 @@ void IrcClient::handlePrivmsg(const QString &nick, const QString &target,
     emit think(target, nick, text);
     return;
   }
-  if (annoMode == static_cast<int>(ComicMode::Whisper)) {
-    emit whisper(target, nick, text);
-    return;
-  }
-
   emit privmsg(target, nick, text);
 }
 
@@ -497,16 +620,22 @@ bool IrcClient::stripAnnotations(QString &text, Emotion *faceEmotion, int *mode,
   while (i < n) {
     const char c = body.at(i);
     if (c == 'G' || c == 'g') {
-      i += 4; // <torso index><emotion><intensity>
-    } else if (c == 'E' || c == 'e') {
+      // <torso index><emotion><intensity>; a gesture here (wave/point,
+      // index >= 10) is the pose that matters.
       if (i + 3 <= n) {
-        const int emInt = body.at(i + 1) - '0';
-        const int inInt = body.at(i + 2) - '0';
-        const qreal step = 2.0 * M_PI / 8.0;
-        if (emInt >= 1 && emInt <= 8)
-          face.emotion = float((emInt - 1) * step);
-        else
-          face.emotion = 0.f;
+        const int emInt = body.at(i + 2) - '0';
+        const int inInt = body.at(i + 3) - '0';
+        if (emInt >= 10) {
+          face.emotion = emotionToFloat(emInt);
+          face.intensity = qBound(0.f, float(inInt) / 10.f, 1.f);
+        }
+      }
+      i += 4;
+    } else if (c == 'E' || c == 'e') {
+      if (i + 3 <= n && face.emotion < 1000.f) {
+        const int emInt = body.at(i + 2) - '0';
+        const int inInt = body.at(i + 3) - '0';
+        face.emotion = emotionToFloat(emInt);
         face.intensity = qBound(0.f, float(inInt) / 10.f, 1.f);
       }
       i += 4;

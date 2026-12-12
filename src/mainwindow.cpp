@@ -5,6 +5,9 @@
 #include "setupdialog.h"
 
 #include <QAction>
+#include <QApplication>
+#include <QLineEdit>
+#include <QPlainTextEdit>
 #include <QActionGroup>
 #include <QClipboard>
 #include <QCloseEvent>
@@ -97,6 +100,18 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
   connect(&m_irc, &IrcClient::userQuit, this, &MainWindow::routeUserQuit);
   connect(&m_irc, &IrcClient::nickChanged, this, &MainWindow::routeNickChanged);
   connect(&m_irc, &IrcClient::namesList, this, &MainWindow::routeNames);
+  connect(&m_irc, &IrcClient::userKicked, this,
+          [this](const QString &ch, const QString &kickee,
+                 const QString &kicker, const QString &reason) {
+            if (RoomWidget *r = roomForChannel(ch, false))
+              r->onUserKicked(ch, kickee, kicker, reason);
+          });
+  connect(&m_irc, &IrcClient::userModeChanged, this,
+          [this](const QString &ch, const QString &nick, QChar mode,
+                 bool added) {
+            if (RoomWidget *r = roomForChannel(ch, false))
+              r->onUserModeChanged(ch, nick, mode, added);
+          });
   connect(&m_irc, &IrcClient::appearsAs, this, &MainWindow::routeAppearsAs);
   connect(&m_irc, &IrcClient::backdropAnnounce, this,
           &MainWindow::routeBackdrop);
@@ -126,14 +141,22 @@ QMenu *MainWindow::buildFileMenu() {
 
 QMenu *MainWindow::buildEditMenu() {
   QMenu *menu = new QMenu(tr("&Edit"), this);
-  menu->addAction(tr("&Undo\tCtrl+Z"), this, &MainWindow::notImplemented);
+  auto editOp = [this](const char *op) {
+    QWidget *w = QApplication::focusWidget();
+    if (auto *le = qobject_cast<QLineEdit *>(w))
+      QMetaObject::invokeMethod(le, op);
+    else if (auto *te = qobject_cast<QPlainTextEdit *>(w))
+      QMetaObject::invokeMethod(te, op);
+  };
+  menu->addAction(tr("&Undo\tCtrl+Z"), this, [editOp] { editOp("undo"); });
   menu->addSeparator();
-  menu->addAction(tr("Cu&t\tCtrl+X"), this, &MainWindow::notImplemented);
-  menu->addAction(tr("&Copy\tCtrl+C"), this, &MainWindow::notImplemented);
-  menu->addAction(tr("&Paste\tCtrl+V"), this, &MainWindow::notImplemented);
-  menu->addAction(tr("C&lear\tDel"), this, &MainWindow::notImplemented);
+  menu->addAction(tr("Cu&t\tCtrl+X"), this, [editOp] { editOp("cut"); });
+  menu->addAction(tr("&Copy\tCtrl+C"), this, [editOp] { editOp("copy"); });
+  menu->addAction(tr("&Paste\tCtrl+V"), this, [editOp] { editOp("paste"); });
+  menu->addAction(tr("C&lear\tDel"), this, [editOp] { editOp("clear"); });
   menu->addSeparator();
-  menu->addAction(tr("Select &All\tCtrl+A"), this, &MainWindow::notImplemented);
+  menu->addAction(tr("Select &All\tCtrl+A"), this,
+                  [editOp] { editOp("selectAll"); });
   menu->addAction(tr("Clear &History"), this, &MainWindow::clearHistory);
   return menu;
 }
@@ -141,7 +164,13 @@ QMenu *MainWindow::buildEditMenu() {
 QMenu *MainWindow::buildViewMenu() {
   QMenu *menu = new QMenu(tr("&View"), this);
 
-  menu->addAction(tr("&Toolbar\tMain"), this, &MainWindow::notImplemented);
+  QAction *tb = menu->addAction(tr("&Toolbar\tMain"));
+  tb->setCheckable(true);
+  tb->setChecked(true);
+  connect(tb, &QAction::toggled, this, [this](bool on) {
+    for (QToolBar *bar : findChildren<QToolBar *>())
+      bar->setVisible(on);
+  });
 
   menu->addSeparator();
 
@@ -149,7 +178,11 @@ QMenu *MainWindow::buildViewMenu() {
   menu->addAction(m_actText);
 
   menu->addSeparator();
-  menu->addAction(tr("&Status Bar"), this, &MainWindow::notImplemented);
+  QAction *sb = menu->addAction(tr("&Status Bar"));
+  sb->setCheckable(true);
+  sb->setChecked(true);
+  connect(sb, &QAction::toggled, this,
+          [this](bool on) { statusBar()->setVisible(on); });
   menu->addAction(tr("Message of the &Day"), this, &MainWindow::notImplemented);
   menu->addSeparator();
   menu->addAction(tr("&Options...\tCtrl+Q"), this, &MainWindow::openSettings);
@@ -198,12 +231,20 @@ QMenu *MainWindow::buildMemberMenu() {
   menu->addAction(tr("&Away from Keyboard..."), this,
                   &MainWindow::notImplemented);
   menu->addSeparator();
-  menu->addAction(tr("&Get Profile"), this, &MainWindow::notImplemented);
-  menu->addAction(tr("Get &Identity"), this, &MainWindow::notImplemented);
-  menu->addAction(tr("&Whisper Box..."), this, &MainWindow::notImplemented);
+  menu->addAction(tr("&Get Profile"), this, [this] {
+    if (RoomWidget *r = currentRoom()) r->getProfileSelected();
+  });
+  menu->addAction(tr("Get &Identity"), this, [this] {
+    if (RoomWidget *r = currentRoom()) r->getIdentitySelected();
+  });
+  menu->addAction(tr("&Whisper Box..."), this, [this] {
+    if (RoomWidget *r = currentRoom()) r->whisperSelected();
+  });
   menu->addAction(tr("Add to Notifi&cations..."), this,
                   &MainWindow::notImplemented);
-  menu->addAction(tr("&Ignore"), this, &MainWindow::notImplemented);
+  menu->addAction(tr("&Ignore"), this, [this] {
+    if (RoomWidget *r = currentRoom()) r->ignoreSelected();
+  });
   menu->addSeparator();
   menu->addAction(tr("Send &E-mail"), this, &MainWindow::notImplemented);
   menu->addAction(tr("Send &File..."), this, &MainWindow::notImplemented);
@@ -304,7 +345,11 @@ QToolBar *MainWindow::buildUserToolbar() {
   bar->setIconSize(QSize(16, 16));
   QAction *away = bar->addAction(icons::user(0), tr("Away from Keyboard"));
   away->setCheckable(true);
-  connect(away, &QAction::toggled, this, &MainWindow::notImplemented);
+  connect(away, &QAction::toggled, this, [this](bool on) {
+    if (m_irc.isConnected())
+      m_irc.sendRaw(on ? QStringLiteral("AWAY :away from keyboard")
+                       : QStringLiteral("AWAY"));
+  });
   bar->addAction(icons::user(1), tr("Get Identity"), this,
                  &MainWindow::notImplemented);
   bar->addAction(icons::user(2), tr("Ignore"), this,
@@ -340,14 +385,23 @@ void MainWindow::enterRoom() {
     return;
 
   const AppSettings r = dlg.resultSettings();
+  m_settings.server = r.server;
   m_settings.port = r.port;
+  m_settings.channel = r.channel;
   m_settings.nick = r.nick;
   m_settings.avatarName = r.avatarName;
+  m_settings.useTls = r.useTls;
   m_settings.save();
+  for (auto it = m_rooms.begin(); it != m_rooms.end(); ++it)
+    it.value()->applySettings();
 
+  if (m_irc.isConnected()) {
+    m_irc.joinChannel(r.channel);
+    return;
+  }
   m_status->setText(tr("Connecting to %1…").arg(m_settings.server));
   m_irc.connectToHost(m_settings.server, m_settings.port, m_settings.nick,
-                      m_settings.user, m_settings.realName);
+                      m_settings.user, m_settings.realName, m_settings.useTls);
   m_irc.joinChannel(r.channel);
 }
 
@@ -381,11 +435,14 @@ void MainWindow::sessionConnect() {
   m_settings.channel = r.channel;
   m_settings.nick = r.nick;
   m_settings.avatarName = r.avatarName;
+  m_settings.useTls = r.useTls;
   m_settings.save();
+  for (auto it = m_rooms.begin(); it != m_rooms.end(); ++it)
+    it.value()->applySettings();
 
   m_status->setText(tr("Connecting to %1…").arg(m_settings.server));
   m_irc.connectToHost(m_settings.server, m_settings.port, m_settings.nick,
-                      m_settings.user, m_settings.realName);
+                      m_settings.user, m_settings.realName, m_settings.useTls);
   m_irc.joinChannel(m_settings.channel);
 }
 
@@ -438,8 +495,9 @@ void MainWindow::onChannelJoined(const QString &channel) {
   RoomWidget *room = roomForChannel(channel, true);
   m_tabs->setCurrentWidget(room);
   m_status->setText(tr("Joined %1").arg(channel));
+  // Character announced once on join (JoinEntry::Execute in original).
+  // Backdrop is NOT advertised on join; only explicit operator sync.
   m_irc.announceAppearance(channel, m_settings.avatarName);
-  m_irc.announceBackdrop(channel, m_settings.backdropName);
 }
 
 void MainWindow::onChannelParted(const QString &channel) {
