@@ -33,6 +33,10 @@ struct Balloon {
   int lineHeightPx() const;
   int widestWordPx() const;
   void layout(const QRect &slot, const QRect &spriteRect, const QPoint &facePt);
+  // X where the tail leaves the cloud bottom (AddArrow xbreak, clamped to
+  // the bottom line span and by the 45-degree rule). Panel layout uses
+  // this exact value for tail-overlap checks; valid after layout().
+  qreal tailBreakX() const;
   // Truncate `text` to `box`, filling displayText and rest. True if it split.
   bool fitText(const QRect &box);
   void paint(QPainter *p) const;

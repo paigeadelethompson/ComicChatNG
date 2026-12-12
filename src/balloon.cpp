@@ -1,6 +1,7 @@
 #include "balloon.h"
 
 #include <QFont>
+#include <QFontDatabase>
 #include <QFontMetrics>
 #include <QPainterPath>
 #include <QPointF>
@@ -12,10 +13,19 @@
 namespace {
 
   QFont comicFont(bool italic = false) {
-    // Original: IDS_DFLT_COMICSPNTSIZE = 12, IDS_COMICS_BOLD_DFLT = 700.
-    QFont f(QStringLiteral("Comic Sans MS"), 12, QFont::Bold);
-    if (!QFont(f).exactMatch())
-      f = QFont(QStringLiteral("DejaVu Sans"), 12, QFont::Bold);
+    // Original: ID_COMIC_FONT_NAME = "Comic Sans MS",
+    // IDS_DFLT_COMICSPNTSIZE = 12, IDS_COMICS_BOLD_DFLT = 700
+    // (chat.rc / InitializeComicsFonts); whisper is the same LOGFONT with
+    // lfItalic set (fonts.cpp SetFonts).
+    // The bundled ComicSansMS.ttf is Regular only, so exactMatch() is
+    // false for the bold/italic request -- do NOT fall back on that:
+    // Qt/fontconfig synthesizes bold and oblique from the Regular face,
+    // which is what the original got from GDI. Only fall back if the
+    // family is absent entirely (bundled font failed to load).
+    QString family = QStringLiteral("Comic Sans MS");
+    if (!QFontDatabase::families().contains(family))
+      family = QStringLiteral("DejaVu Sans");
+    QFont f(family, 12, QFont::Bold);
     f.setItalic(italic);
     return f;
   }
@@ -343,6 +353,27 @@ void Balloon::layout(const QRect &slot, const QRect &spriteRect,
   build(rect);
 }
 
+qreal Balloon::tailBreakX() const {
+  // AddArrow(): xbreak clamped to the bottom line span (SMALLDELTA=150
+  // twips), then the 45-degree clamp moves xbreak toward the tip.
+  const int n = m_lineRects.size();
+  if (n == 0)
+    return rect.center().x();
+  constexpr qreal tw = 1.0 / 15.0;
+  const int lineH = balloonLineH(QFontMetrics(comicFont(kind == BalloonKind::Whisper)));
+  const qreal bottomY = rect.top() + m_lineRects[0].top() + n * lineH + 60 * tw;
+  qreal xb = qBound(rect.left() + m_lineRects[n - 1].left() + 150 * tw,
+                    qreal(faceP.x()),
+                    rect.left() + m_lineRects[n - 1].right() + 1 - 150 * tw);
+  qreal tipY = sprite.top() - 200 * tw;
+  if (tipY - bottomY < 100 * tw)
+    tipY = bottomY + 100 * tw;
+  const qreal dy = tipY - bottomY;
+  if (std::abs(faceP.x() - xb) > dy)
+    xb = faceP.x() - (faceP.x() > xb ? dy : -dy);
+  return xb;
+}
+
 bool Balloon::fitText(const QRect &box) {
   build(box);
   return !rest.isEmpty();
@@ -468,15 +499,11 @@ void Balloon::paint(QPainter *p) const {
       // tip at (arrowX, bodyTop+200), 45-degree clamp by moving xbreak,
       // MINTAILHEIGHT=100. Tail sides are CArc segments, altitude 5% of
       // tail length (balloon.cpp:1513-1535, traj.cpp CArc).
-      qreal xb = qBound(lineLeft[n - 1] + 150 * tw, qreal(faceP.x()),
-                        lineRight[n - 1] - 150 * tw);
+      const qreal xb = tailBreakX();
       const qreal bottomY = finalY;
       qreal tipY = sprite.top() - 200 * tw;
       if (tipY - bottomY < 100 * tw)
         tipY = bottomY + 100 * tw;
-      const qreal dy = tipY - bottomY;
-      if (std::abs(faceP.x() - xb) > dy)
-        xb = faceP.x() - (faceP.x() > xb ? dy : -dy);
       const qreal halfGap = 80 * tw;
       const QPointF gapL(xb - halfGap, bottomY), gapR(xb + halfGap, bottomY);
       const QPointF tip(faceP.x(), tipY);

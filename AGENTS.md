@@ -42,6 +42,13 @@ The original Comic Chat behavior is the reference. Key invariants:
   constants and beta-spline outline (tension 5, bias 1) hugging the
   ragged text edge. Think = bubble trail, no tail. Whisper = white fill,
   dashed outline, italic. Action = boxed, no tail.
+- Balloon/title text is Comic Sans MS 12pt weight 700 (whisper: same +
+  italic), per ID_COMIC_FONT_NAME / IDS_DFLT_COMICSPNTSIZE /
+  IDS_COMICS_BOLD_DFLT. The bundled `font/ComicSansMS.ttf` is Regular
+  only: never gate on `QFont::exactMatch()` (false for bold/italic) or
+  it falls back to DejaVu Sans — Qt synthesizes bold/oblique from the
+  Regular face. Member list and other UI text keep the native GUI font,
+  as in the original.
 - Emotion rules are the original small table (all-caps/`!!!` shout,
   LOL laugh, `:) :( ;)` happy/sad/coy, "you…" point-other, "I…"
   point-self, hi/hello/bye wave). Do not invent keyword emotions.
