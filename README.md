@@ -27,8 +27,7 @@ All 25 characters:
 - Zlib
 - A CMake + C++17 compiler
 
-The program builds against the original art/UI resource files under
-`v2.5-beta-1-modern/` (auto-copied into `res/`).
+Character/backdrop art lives in `v2.5-beta-1-modern/comicart/` (`.avb` / `.bgb`); UI resources are in `res/`.
 
 ## Building
 
