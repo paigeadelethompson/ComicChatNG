@@ -283,18 +283,15 @@ bool ComicPanel::layout() {
       tail.halfWidth = 14; // ENDBUBBLEWIDTH/2 = 200 twips
       return tail;
     }
-    // Matches Balloon::paint AddArrow: xbreak clamped to bottom-line span
-    // (approx rect inset), 45-degree clamp moves xbreak, tip at arrowX.
-    qreal xb = qBound(rect.left() + 19.0, qreal(fc.x()), rect.right() - 19.0);
-    if (rect.width() <= 38)
-      xb = rect.center().x();
+    // Exact painted geometry: xbreak is clamped to the bottom line span
+    // (not arrowX), so the tail can run diagonally across a neighbouring
+    // cloud -- Balloon::tailBreakX() is the same value paint() uses.
+    // bl must already be laid out (sim / placed balloon).
+    const qreal xb = bl.tailBreakX();
     const qreal bottomY = rect.bottom() - 1;
     qreal tipY = spr.top() - 13;
     if (tipY - bottomY < 7)
       tipY = bottomY + 7;
-    const qreal dy = tipY - bottomY;
-    if (std::abs(fc.x() - xb) > dy)
-      xb = fc.x() - (fc.x() > xb ? dy : -dy);
     const QPointF tip(fc.x(), tipY);
     tail.segs.append(QLineF(QPointF(xb - 5.3, bottomY), tip));
     tail.segs.append(QLineF(QPointF(xb + 5.3, bottomY), tip));
@@ -395,7 +392,7 @@ bool ComicPanel::layout() {
       if (nb > 1 && !sim.rest.isEmpty())
         return false;
       outBox = cloudBox(sim.rect);
-      outTail = tailFor(b, sim.rect, sprite, face);
+      outTail = tailFor(sim, sim.rect, sprite, face);
       if (sim.rect.bottom() > freeRect.bottom() - minHook)
         return false;
       for (const QRect &cb : cloudBoxes) {

@@ -75,13 +75,67 @@ void PageView::reflowForWidth(int viewportWidth) {
   if (cell == m_cell)
     return relayout();
   m_cell = cell;
-  // Uniform grid: re-layout every existing panel at the new size.
-  for (int i = 0; i < m_panels.size(); ++i) {
-    m_panels[i].size = m_cell;
-    m_panels[i].establishing = i == 0;
-    m_panels[i].layout();
-    m_rendered[i] = m_panels[i].render();
+  // Uniform grid: re-layout every existing panel at the new size. Like
+  // the original's history reload on SetPanelsWide, a panel whose
+  // balloons no longer fit clear of each other at the new size is split
+  // into multiple frames -- never rendered with overlapping balloons.
+  QVector<ComicPanel> rebuilt;
+  for (const ComicPanel &panel : m_panels) {
+    QVector<Balloon> pending = panel.balloons;
+    if (pending.isEmpty()) {
+      ComicPanel copy = panel;
+      copy.size = m_cell;
+      copy.establishing = rebuilt.isEmpty();
+      copy.layout();
+      rebuilt.append(copy);
+      continue;
+    }
+    while (!pending.isEmpty()) {
+      ComicPanel sub;
+      sub.backdrop = panel.backdrop;
+      sub.size = m_cell;
+      sub.establishing = rebuilt.isEmpty();
+      int taken = 0;
+      for (const Balloon &b : pending) {
+        ComicPanel trial = sub;
+        trial.balloons.append(b);
+        // Only speakers (plus their talk-tos) are in frame.
+        for (const PanelCharacter &ch : panel.characters) {
+          bool keep = false;
+          for (const Balloon &tb : trial.balloons)
+            keep = keep || ch.nick.compare(tb.speaker, Qt::CaseInsensitive) == 0;
+          if (!keep)
+            for (const PanelCharacter &sp : panel.characters)
+              keep = keep || (!sp.talkTo.isEmpty() &&
+                              ch.nick.compare(sp.talkTo, Qt::CaseInsensitive) == 0 &&
+                              trial.containsSpeaker(sp.nick));
+          if (keep && !trial.containsSpeaker(ch.nick))
+            trial.characters.append(ch);
+        }
+        trial.layout();
+        if (!trial.fits && taken > 0)
+          break;
+        sub = trial;
+        ++taken;
+        if (!trial.fits)
+          break; // lone balloon force-fit/split; leftovers handled below
+      }
+      rebuilt.append(sub);
+      pending = pending.mid(taken);
+      // Overflow text from a force-fit lone balloon becomes its own frame.
+      for (const BalloonContinuation &c : sub.leftovers) {
+        Balloon cont;
+        cont.kind = c.kind;
+        cont.speaker = c.speaker;
+        cont.text = c.text;
+        pending.prepend(cont);
+      }
+    }
   }
+  m_panels = rebuilt;
+  m_rendered.clear();
+  for (const ComicPanel &panel : m_panels)
+    m_rendered.append(panel.render());
   if (m_hasTitle)
     renderTitle();
   relayout();
