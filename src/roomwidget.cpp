@@ -37,6 +37,8 @@
 #include <QToolButton>
 #include <QVBoxLayout>
 
+#include <algorithm>
+
 #include "icons.h"
 
 RoomWidget::RoomWidget(const QString &channel, ArtManager *art,
@@ -69,6 +71,12 @@ RoomWidget::RoomWidget(const QString &channel, ArtManager *art,
   m_members->setContextMenuPolicy(Qt::CustomContextMenu);
   connect(m_members, &QListWidget::customContextMenuRequested, this,
           &RoomWidget::showMemberMenu);
+  connect(m_members, &QListWidget::itemDoubleClicked, this,
+          [this](QListWidgetItem *item) {
+            const QString nick = item->data(Qt::UserRole).toString();
+            if (m_irc && m_irc->isConnected())
+              m_irc->requestProfile(nick);
+          });
 
   m_preview = new QLabel;
   m_preview->setAlignment(Qt::AlignCenter);
@@ -178,15 +186,79 @@ void RoomWidget::appendText(const QString &line) {
   m_textView->appendPlainText(line);
 }
 
-void RoomWidget::ensureMember(const QString &nick) {
-  for (int i = 0; i < m_members->count(); ++i) {
-    if (m_members->item(i)->text().compare(nick, Qt::CaseInsensitive) == 0)
-      return;
+QString RoomWidget::memberNick(int row) const {
+  QListWidgetItem *item = m_members->item(row);
+  return item ? item->data(Qt::UserRole).toString() : QString();
+}
+
+int RoomWidget::memberRow(const QString &nick) const {
+  for (int i = 0; i < m_members->count(); ++i)
+    if (memberNick(i).compare(nick, Qt::CaseInsensitive) == 0)
+      return i;
+  return -1;
+}
+
+bool RoomWidget::isOperator(const QString &nick) const {
+  const QString st = m_memberStatus.value(nick.toLower());
+  return st.contains(QLatin1Char('@')) || st.contains(QLatin1Char('~')) ||
+         st.contains(QLatin1Char('&'));
+}
+
+void RoomWidget::sortMembers() {
+  // Original order: operators, then speakers, then spectators, alpha
+  // within each (GetSort/GetSortPosition in memblst.cpp). Voice counts as
+  // speaker. Selection (talk-tos) is preserved across the re-sort.
+  auto rank = [this](const QString &nick) {
+    const QString st = m_memberStatus.value(nick.toLower());
+    if (st.contains(QLatin1Char('@')) || st.contains(QLatin1Char('~')) ||
+        st.contains(QLatin1Char('&')))
+      return 0;
+    if (st.contains(QLatin1Char('%')))
+      return 1;
+    if (st.contains(QLatin1Char('+')))
+      return 2;
+    return 3;
+  };
+  QSet<QString> selected;
+  for (QListWidgetItem *item : m_members->selectedItems())
+    selected.insert(item->data(Qt::UserRole).toString().toLower());
+  QList<QListWidgetItem *> items;
+  while (m_members->count() > 0)
+    items.append(m_members->takeItem(0));
+  std::sort(items.begin(), items.end(),
+            [&](QListWidgetItem *a, QListWidgetItem *b) {
+              const QString na = a->data(Qt::UserRole).toString();
+              const QString nb = b->data(Qt::UserRole).toString();
+              if (rank(na) != rank(nb))
+                return rank(na) < rank(nb);
+              return na.compare(nb, Qt::CaseInsensitive) < 0;
+            });
+  for (QListWidgetItem *item : items) {
+    m_members->addItem(item);
+    item->setSelected(
+        selected.contains(item->data(Qt::UserRole).toString().toLower()));
   }
-  m_members->addItem(nick);
+}
+
+void RoomWidget::ensureMember(const QString &nick, const QString &status) {
+  const int existing = memberRow(nick);
+  if (existing >= 0) {
+    if (!status.isEmpty()) {
+      m_memberStatus.insert(nick.toLower(), status);
+      m_members->item(existing)->setText(status.left(1) + nick);
+      sortMembers();
+    }
+    return;
+  }
+  auto *item = new QListWidgetItem(status.left(1) + nick);
+  item->setData(Qt::UserRole, nick);
+  m_members->addItem(item);
+  if (!status.isEmpty())
+    m_memberStatus.insert(nick.toLower(), status);
   if (!m_userAvatars.contains(nick.toLower()))
     m_userAvatars.insert(nick.toLower(), m_art->nextAvatarName());
-  applyMemberIcon(m_members->count() - 1);
+  applyMemberIcon(memberRow(nick));
+  sortMembers();
   if (m_settings->comicView && m_titleDone)
     updateTitlePanel();
 }
@@ -195,7 +267,7 @@ void RoomWidget::applyMemberIcon(int row) {
   QListWidgetItem *item = m_members->item(row);
   if (!item)
     return;
-  const QString name = m_userAvatars.value(item->text().toLower());
+  const QString name = m_userAvatars.value(memberNick(row).toLower());
   if (name.isEmpty()) {
     item->setIcon(QIcon());
     return;
@@ -209,13 +281,13 @@ void RoomWidget::applyMemberIcon(int row) {
 }
 
 void RoomWidget::removeMember(const QString &nick) {
-  for (int i = 0; i < m_members->count(); ++i) {
-    if (m_members->item(i)->text().compare(nick, Qt::CaseInsensitive) == 0) {
-      delete m_members->takeItem(i);
-      break;
-    }
-  }
+  const int row = memberRow(nick);
+  if (row >= 0)
+    delete m_members->takeItem(row);
+  m_memberStatus.remove(nick.toLower());
   m_userTalkTos.remove(nick.toLower());
+  if (m_whisperTarget.compare(nick, Qt::CaseInsensitive) == 0)
+    m_whisperTarget.clear();
   if (m_settings->comicView && m_titleDone)
     updateTitlePanel();
 }
@@ -258,7 +330,8 @@ void RoomWidget::sendSay() {
           m_irc->sendComicMessage(m_channel, thought, ComicMode::Think,
                                   talkTos);
         else
-          m_irc->sendPrivmsg(m_channel, thought);
+          m_irc->sendAction(m_channel,
+                            QStringLiteral("thinks:  %1").arg(thought));
       }
       onThink(m_channel, m_settings->nick, thought);
     } else if (cmd.startsWith(QLatin1String("appear "), Qt::CaseInsensitive)) {
@@ -313,21 +386,29 @@ void RoomWidget::sendSay() {
       if (comic)
         m_irc->sendComicMessage(m_channel, text, ComicMode::Think, talkTos);
       else if (!localOnly)
-        m_irc->sendPrivmsg(m_channel, text);
+        m_irc->sendAction(m_channel, QStringLiteral("thinks:  %1").arg(text));
       onThink(m_channel, m_settings->nick, text);
     } else if (m_sayMode == 2) {
-      if (!m_whisperTarget.isEmpty()) {
-        if (comic)
-          m_irc->sendComicMessage(m_whisperTarget, text, ComicMode::Whisper,
-                                  {m_whisperTarget});
-        else if (!localOnly)
-          m_irc->sendPrivmsg(m_whisperTarget, text);
-        onWhisper(m_settings->nick, m_whisperTarget, text);
-        appendText(
-            QStringLiteral("[whisper to %1] %2").arg(m_whisperTarget, text));
+      // Whisper recipients are the selected members (original
+      // g_rgpuiWhisperees, sent one private message each with the full
+      // recipient list in the T annotation); the right-click target is
+      // only a fallback when nothing is selected.
+      QStringList targets = talkTos;
+      if (targets.isEmpty() && !m_whisperTarget.isEmpty())
+        targets = {m_whisperTarget};
+      if (!targets.isEmpty()) {
+        for (const QString &who : targets) {
+          if (comic)
+            m_irc->sendComicMessage(who, text, ComicMode::Whisper, targets);
+          else if (!localOnly)
+            m_irc->sendPrivmsg(who, text);
+        }
+        onWhisper(m_settings->nick, targets.first(), text);
+        appendText(QStringLiteral("[whisper to %1] %2")
+                       .arg(targets.join(QStringLiteral(", ")), text));
       } else {
-        appendText(tr("[whisper] Right-click a member and choose “Whisper…” to "
-                      "pick a target."));
+        appendText(tr("[whisper] Select member(s) in the list, or "
+                      "right-click a member and choose “Whisper…”."));
       }
     } else {
       if (comic)
@@ -348,7 +429,7 @@ void RoomWidget::addComicLine(const QString &nick, const QString &text,
 }
 
 void RoomWidget::addComicBalloon(const QString &nick, const QString &text,
-                                 BalloonKind kind, int depth) {
+                                 BalloonKind kind, int depth, bool forceNew) {
   constexpr int kMaxBalloonsPerPanel = 5;
 
   // The very first frame is preceded by the comic-strip title card
@@ -358,11 +439,14 @@ void RoomWidget::addComicBalloon(const QString &nick, const QString &text,
 
   bool merging = false;
   ComicPanel panel;
-  if (m_pageView->panelCount() > 0) {
-    const ComicPanel last = m_pageView->lastPanel();
-    if (last.balloons.size() < kMaxBalloonsPerPanel &&
-        !last.containsSpeaker(nick) && kind != BalloonKind::Action) {
-      panel = last;
+  ComicPanel lastPanel;
+  if (!forceNew && m_pageView->panelCount() > 0) {
+    lastPanel = m_pageView->lastPanel();
+    // AddLine(): clone/merge unless action box, 5 elements already, or the
+    // speaker is already in the panel.
+    if (lastPanel.balloons.size() < kMaxBalloonsPerPanel &&
+        !lastPanel.containsSpeaker(nick) && kind != BalloonKind::Action) {
+      panel = lastPanel;
       merging = true;
     }
   }
@@ -372,9 +456,9 @@ void RoomWidget::addComicBalloon(const QString &nick, const QString &text,
   else if (Backdrop *bd = m_art->defaultBackdrop())
     panel.backdrop = bd->image();
 
-  // The speaker, plus the previous speaker so the frame reads like a
-  // conversation, plus anyone the speaker was addressing ("T" annotation), so
-  // the panel shows who is being talked at — original AddTalkTos() behavior.
+  // Only speakers are in the frame (LayoutAvatars drops non-speakers),
+  // plus anyone the speaker was addressing ("T" annotation) via
+  // AddTalkTos(), capped at 5 bodies.
   QStringList actors = panelForActors(nick);
   const QStringList targets = talkTosFor(nick);
   for (const QString &t : targets) {
@@ -430,6 +514,14 @@ void RoomWidget::addComicBalloon(const QString &nick, const QString &text,
   else
     m_pageView->addPanel(panel);
 
+  // LayoutBalloons() failed: the balloon doesn't fit this frame, so the
+  // original discards the merged panel, starts a new one, and retries.
+  if (merging && !m_pageView->lastPanel().fits) {
+    m_pageView->replaceLastPanel(lastPanel);
+    addComicBalloon(nick, text, kind, depth, /*forceNew=*/true);
+    return;
+  }
+
   // A message too long for its frame is not cut off: the overflow is queued as
   // a continuation panel, exactly like the original Comic Chat did.
   if (depth < 6) {
@@ -452,7 +544,9 @@ void RoomWidget::onEmotionChanged(const Emotion &e) {
 }
 
 void RoomWidget::refreshSelfPreview() {
-  const QString name = avatarFor(m_settings->nick);
+  // The emote-picker preview is *you*: always the currently selected
+  // character, not whatever avatar the room last recorded for your nick.
+  const QString name = m_settings->avatarName;
   if (Avatar *av = m_art->avatar(name)) {
     const QImage img = av->renderForEmotion(m_selfEmotion).image;
     if (!img.isNull())
@@ -462,13 +556,10 @@ void RoomWidget::refreshSelfPreview() {
 }
 
 QStringList RoomWidget::panelForActors(const QString &speaker) {
-  QStringList actors;
-  actors.append(speaker);
-  if (!m_previousSpeaker.isEmpty() &&
-      m_previousSpeaker.compare(speaker, Qt::CaseInsensitive) != 0)
-    actors.append(m_previousSpeaker);
+  // FetchSpeaker() only; earlier speakers stay via panel cloning, and
+  // talk-tos are added separately. No gratuitous previous speaker.
   m_previousSpeaker = speaker;
-  return actors;
+  return {speaker};
 }
 
 void RoomWidget::applySettings() {
@@ -490,6 +581,7 @@ void RoomWidget::setSelfAvatar(const QString &name) {
   if (m_irc && m_irc->isConnected() && !local)
     m_irc->announceAppearance(m_channel, name);
   onAppearsAs(m_settings->nick, name);
+  refreshSelfPreview();
   updateTitlePanel();
 }
 
@@ -539,7 +631,7 @@ void RoomWidget::updateTitlePanel() {
 
   addStar(m_settings->nick);
   for (int i = 0; i < m_members->count(); ++i)
-    addStar(m_members->item(i)->text());
+    addStar(memberNick(i));
 
   m_pageView->setTitle(m_comicsTitle, stars);
   m_titleDone = true;
@@ -595,11 +687,20 @@ void RoomWidget::showRoomMenu(const QPoint &gpos) {
     a->setCheckable(true);
     a->setChecked(name.compare(m_roomBackdrop, Qt::CaseInsensitive) == 0);
     connect(a, &QAction::triggered, this, [this, name] {
+      // Changing your own backdrop is local. The original only told the
+      // room on the explicit admin "sync backdrop" command
+      // (OnAdminBgrndsync -> ChatSyncBackDrop), and receivers only
+      // honoured it from operators.
       m_roomBackdrop = name;
-      if (m_irc && m_irc->isConnected())
-        m_irc->announceBackdrop(m_channel, name);
+      m_settings->backdropName = name;
+      m_settings->save();
     });
   }
+  connect(menu.addAction(tr("Sync Backdrop to Room")), &QAction::triggered,
+          this, [this] {
+            if (m_irc && m_irc->isConnected())
+              m_irc->announceBackdrop(m_channel, m_roomBackdrop);
+          });
   menu.exec(m_comicScroll->mapToGlobal(gpos));
 }
 
@@ -631,7 +732,7 @@ void RoomWidget::showMemberMenu(const QPoint &pos) {
     return;
   }
 
-  const QString nick = item->text();
+  const QString nick = item->data(Qt::UserRole).toString();
   QMenu menu(this);
   const bool local =
       m_channel.compare(QStringLiteral("#local"), Qt::CaseInsensitive) == 0;
@@ -780,21 +881,16 @@ void RoomWidget::onWhisper(const QString &sender, const QString &who,
     return;
   ensureMember(sender);
   if (m_settings->comicView)
-    addComicBalloon(sender, QStringLiteral("%1 %2").arg(sender, text),
-                    BalloonKind::Whisper);
+    addComicBalloon(sender, text, BalloonKind::Whisper);
 }
 
 void RoomWidget::onUserJoined(const QString &channel, const QString &nick) {
   if (channel.compare(m_channel, Qt::CaseInsensitive) != 0)
     return;
   ensureMember(nick);
-  if (nick.compare(m_settings->nick, Qt::CaseInsensitive) == 0 && m_irc &&
-      m_irc->isConnected()) {
-    const QString av = avatarFor(nick);
-    m_irc->announceAppearance(m_channel, av);
-    m_irc->announceBackdrop(m_channel, m_roomBackdrop);
-    onAppearsAs(nick, av);
-  }
+  // Self-join character announcement happens once, in MainWindow::
+  // onChannelJoined (original: JoinEntry::Execute). Backdrop is never
+  // announced on join.
   appendText(QStringLiteral("* %1 has joined %2").arg(nick, channel));
 }
 
@@ -812,25 +908,90 @@ void RoomWidget::onUserQuit(const QString &nick, const QString &reason) {
 }
 
 void RoomWidget::onNickChanged(const QString &oldNick, const QString &newNick) {
-  for (int i = 0; i < m_members->count(); ++i) {
-    if (m_members->item(i)->text().compare(oldNick, Qt::CaseInsensitive) == 0) {
-      m_members->item(i)->setText(newNick);
-      break;
-    }
+  const int row = memberRow(oldNick);
+  if (row >= 0) {
+    QListWidgetItem *item = m_members->item(row);
+    item->setData(Qt::UserRole, newNick);
+    item->setText(m_memberStatus.value(oldNick.toLower()).left(1) + newNick);
   }
-  if (m_userAvatars.contains(oldNick.toLower())) {
-    m_userAvatars.insert(newNick.toLower(),
-                         m_userAvatars.take(oldNick.toLower()));
-  }
+  auto moveKey = [](auto &hash, const QString &o, const QString &n) {
+    if (hash.contains(o))
+      hash.insert(n, hash.take(o));
+  };
+  moveKey(m_userAvatars, oldNick.toLower(), newNick.toLower());
+  moveKey(m_userEmotions, oldNick.toLower(), newNick.toLower());
+  moveKey(m_userTalkTos, oldNick.toLower(), newNick.toLower());
+  moveKey(m_memberStatus, oldNick.toLower(), newNick.toLower());
+  if (m_ignored.remove(oldNick.toLower()))
+    m_ignored.insert(newNick.toLower());
+  if (m_whisperTarget.compare(oldNick, Qt::CaseInsensitive) == 0)
+    m_whisperTarget = newNick;
+  if (oldNick.compare(m_settings->nick, Qt::CaseInsensitive) == 0)
+    m_settings->nick = newNick;
+  sortMembers();
   appendText(QStringLiteral("* %1 is now known as %2").arg(oldNick, newNick));
+}
+
+void RoomWidget::onUserKicked(const QString &channel, const QString &kickee,
+                              const QString &kicker, const QString &reason) {
+  if (channel.compare(m_channel, Qt::CaseInsensitive) != 0)
+    return;
+  removeMember(kickee);
+  appendText(tr("* %1 was kicked by %2 (%3)").arg(kickee, kicker, reason));
+}
+
+void RoomWidget::onUserModeChanged(const QString &channel, const QString &nick,
+                                   QChar mode, bool added) {
+  if (channel.compare(m_channel, Qt::CaseInsensitive) != 0)
+    return;
+  static const QHash<QChar, QChar> kPrefix = {
+      {QLatin1Char('q'), QLatin1Char('~')}, {QLatin1Char('a'), QLatin1Char('&')},
+      {QLatin1Char('o'), QLatin1Char('@')}, {QLatin1Char('h'), QLatin1Char('%')},
+      {QLatin1Char('v'), QLatin1Char('+')}};
+  const QChar prefix = kPrefix.value(mode);
+  if (prefix.isNull())
+    return;
+  QString st = m_memberStatus.value(nick.toLower());
+  st.remove(prefix);
+  if (added)
+    st.prepend(prefix);
+  if (st.isEmpty())
+    m_memberStatus.remove(nick.toLower());
+  else
+    m_memberStatus.insert(nick.toLower(), st);
+  const int row = memberRow(nick);
+  if (row >= 0)
+    m_members->item(row)->setText(st.left(1) + nick);
+  sortMembers();
+  appendText(tr("* mode %1%2 %3")
+                 .arg(added ? QStringLiteral("+") : QStringLiteral("-"),
+                      QString(mode), nick));
 }
 
 void RoomWidget::onNamesList(const QString &channel, const QStringList &nicks) {
   if (channel.compare(m_channel, Qt::CaseInsensitive) != 0)
     return;
+  const QSet<QString> wasSelected = [&] {
+    QSet<QString> s;
+    for (const QString &n : selectedTalkTos())
+      s.insert(n.toLower());
+    return s;
+  }();
   m_members->clear();
-  for (const QString &n : nicks)
-    ensureMember(n);
+  m_memberStatus.clear();
+  for (const QString &raw : nicks) {
+    QString n = raw;
+    QString status;
+    while (!n.isEmpty() && QStringLiteral("~&@%+").contains(n.at(0))) {
+      status += n.at(0);
+      n = n.mid(1);
+    }
+    if (!n.isEmpty())
+      ensureMember(n, status);
+  }
+  for (int i = 0; i < m_members->count(); ++i)
+    if (wasSelected.contains(memberNick(i).toLower()))
+      m_members->item(i)->setSelected(true);
   if (m_settings->comicView)
     updateTitlePanel();
 }
@@ -840,12 +1001,7 @@ void RoomWidget::onAppearsAs(const QString &nick, const QString &avatarName) {
     return;
   m_userAvatars.insert(nick.toLower(), avatarName);
   ensureMember(nick);
-  for (int i = 0; i < m_members->count(); ++i) {
-    if (m_members->item(i)->text().compare(nick, Qt::CaseInsensitive) == 0) {
-      applyMemberIcon(i);
-      break;
-    }
-  }
+  applyMemberIcon(memberRow(nick));
   appendText(QStringLiteral("* %1 appears as %2").arg(nick, avatarName));
   if (nick.compare(m_settings->nick, Qt::CaseInsensitive) == 0)
     refreshSelfPreview();
@@ -857,7 +1013,12 @@ void RoomWidget::onBackdropAnnounce(const QString &nick,
                                     const QString &backdropName) {
   if (isIgnored(nick))
     return;
-  Q_UNUSED(nick);
+  // Original receivers only honoured BDrop from channel operators
+  // (ProcessComment in protsupp.cpp); anyone else advertising a backdrop
+  // is ignored, not applied.
+  if (!isOperator(nick) &&
+      nick.compare(m_settings->nick, Qt::CaseInsensitive) != 0)
+    return;
   m_roomBackdrop = backdropName;
   appendText(QStringLiteral("* Backdrop set to %1").arg(backdropName));
 }
@@ -871,9 +1032,7 @@ bool RoomWidget::isIgnored(const QString &nick) const {
 QStringList RoomWidget::selectedTalkTos() const {
   QStringList out;
   for (QListWidgetItem *item : m_members->selectedItems()) {
-    QString n = item->text();
-    while (!n.isEmpty() && QStringLiteral("@%+&~*").contains(n.at(0)))
-      n = n.mid(1);
+    QString n = item->data(Qt::UserRole).toString();
     if (n.isEmpty() || n.compare(m_settings->nick, Qt::CaseInsensitive) == 0)
       continue;
     out.append(n);
@@ -907,6 +1066,45 @@ void RoomWidget::onIdentity(const QString &nick, const QString &realName) {
   if (isIgnored(nick))
     return;
   appendText(QStringLiteral("* %1's real identity: %2").arg(nick, realName));
+}
+
+QStringList RoomWidget::selectedMembers() const { return selectedTalkTos(); }
+
+void RoomWidget::getProfileSelected() {
+  if (!m_irc || !m_irc->isConnected())
+    return;
+  for (const QString &n : selectedTalkTos())
+    m_irc->requestProfile(n);
+}
+
+void RoomWidget::getIdentitySelected() {
+  if (!m_irc || !m_irc->isConnected())
+    return;
+  for (const QString &n : selectedTalkTos())
+    m_irc->requestIdentity(n);
+}
+
+void RoomWidget::whisperSelected() {
+  const QStringList sel = selectedTalkTos();
+  if (!sel.isEmpty()) {
+    m_whisperTarget = sel.first();
+    m_sayMode = 2;
+    m_sayEdit->setFocus();
+    appendText(tr("[whispering to %1]").arg(sel.join(QStringLiteral(", "))));
+  }
+}
+
+void RoomWidget::ignoreSelected() {
+  for (const QString &n : selectedTalkTos()) {
+    const QString key = n.toLower();
+    if (m_ignored.contains(key)) {
+      m_ignored.remove(key);
+      appendText(tr("[%1 no longer ignored]").arg(n));
+    } else {
+      m_ignored.insert(key);
+      appendText(tr("[%1 ignored]").arg(n));
+    }
+  }
 }
 
 bool RoomWidget::eventFilter(QObject *watched, QEvent *event) {
