@@ -13,6 +13,7 @@ struct AppSettings {
   QString backdropName = QStringLiteral("room");
   QString artDirectory;
   bool comicView = true;
+  bool useTls = false;
 
   void load();
   void save() const;

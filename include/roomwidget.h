@@ -31,6 +31,11 @@ public:
   QString channel() const { return m_channel; }
   void setComicMode(bool on);
   void applySettings();
+  QStringList selectedMembers() const;
+  void getProfileSelected();
+  void getIdentitySelected();
+  void whisperSelected();
+  void ignoreSelected();
 
 signals:
   void clearHistoryRequested();
@@ -50,6 +55,10 @@ public slots:
   void onUserQuit(const QString &nick, const QString &reason);
   void onNickChanged(const QString &oldNick, const QString &newNick);
   void onNamesList(const QString &channel, const QStringList &nicks);
+  void onUserKicked(const QString &channel, const QString &kickee,
+                    const QString &kicker, const QString &reason);
+  void onUserModeChanged(const QString &channel, const QString &nick,
+                         QChar mode, bool added);
   void onAppearsAs(const QString &nick, const QString &avatarName);
   void onBackdropAnnounce(const QString &nick, const QString &backdropName);
   void onServerMessage(const QString &text);
@@ -73,8 +82,12 @@ private:
   void appendText(const QString &line);
   void addComicLine(const QString &nick, const QString &text, bool isAction);
   void addComicBalloon(const QString &nick, const QString &text,
-                       BalloonKind kind, int depth = 0);
-  void ensureMember(const QString &nick);
+                       BalloonKind kind, int depth = 0, bool forceNew = false);
+  void ensureMember(const QString &nick, const QString &status = {});
+  void sortMembers();
+  QString memberNick(int row) const;
+  int memberRow(const QString &nick) const;
+  bool isOperator(const QString &nick) const;
   void removeMember(const QString &nick);
   void refreshSelfPreview();
   void setSelfAvatar(const QString &name);
@@ -103,7 +116,8 @@ private:
   QHash<QString, QString> m_userAvatars;     // nick lower -> avatar file base
   QHash<QString, Emotion> m_userEmotions;    // nick lower -> annotation emotion
   QHash<QString, QStringList> m_userTalkTos; // nick lower -> addressees
-  QSet<QString> m_ignored;                   // nick lower -> message filter
+  QSet<QString> m_ignored;
+  QHash<QString, QString> m_memberStatus; // nick lower -> prefix chars @%+                   // nick lower -> message filter
   QString m_roomBackdrop;
   QString m_comicsTitle;
   bool m_titleDone = false;

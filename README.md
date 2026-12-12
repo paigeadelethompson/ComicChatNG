@@ -4,7 +4,11 @@ A Qt6 reimplementation of Microsoft Comic Chat 2.5. It connects to a chat server
 and renders conversation as comic-strip panels with characters, speech balloons,
 and emoticons — just like the original client.
 
-![Screenshot](screenshot/Screenshot_20260807_223200.png)
+![Screenshot](screenshot/comicchatng.png)
+
+All 25 characters:
+
+![All characters](screenshot/all-characters.png)
 
 ## Features
 
@@ -13,7 +17,7 @@ and emoticons — just like the original client.
 - Character emotion picker (facial expressions)
 - Original art loader (`.avb` avatar files, `.bgb` backdrop files)
 - Text-view fallback with full chat history
-- IRC client for real room conversations
+- IRC client for real room conversations, with TLS support
 - Classic Chat UI: full menu bar, Main/Text/Member toolbars with the original
   icon set, room properties, and tabbed Chat Options dialog
 

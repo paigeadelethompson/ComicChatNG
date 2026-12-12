@@ -24,6 +24,7 @@ public:
   void replaceLastPanel(const ComicPanel &panel);
   ComicPanel lastPanel() const;
   int panelCount() const { return m_panels.size(); }
+  const QVector<ComicPanel> &panels() const { return m_panels; }
 
   // Re-lay-out every existing panel for a new viewport width (window resized).
   void reflowForWidth(int viewportWidth);

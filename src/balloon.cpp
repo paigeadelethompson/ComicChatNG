@@ -20,32 +20,22 @@ namespace {
     return f;
   }
 
-  // The original's balloon geometry was expressed in units against a ~187-unit
-  // line height: XBORDER=100, YBORDER=40, TOPBORDER=-20, waves 70/300, pen 28.
-  // These helpers keep the same proportions relative to the current line
-  // height.
-  int balloonPadX(const QFontMetrics &fm) {
-    return qMax(5, qRound(fm.height() * 0.53));
-  }
-  int balloonPadY(const QFontMetrics &fm) {
-    return qMax(2, qRound(fm.height() * 0.21));
-  }
-  int balloonTopPad(const QFontMetrics &fm) {
-    return qMax(1, qRound(fm.height() * 0.11));
-  }
-  qreal balloonWaveAmp(const QFontMetrics &fm) {
-    return qBound(qreal(2.5), fm.height() * 0.37, qreal(10.0));
-  }
-  qreal balloonWaveLen(const QFontMetrics &fm) {
-    return qBound(qreal(16.0), fm.height() * 1.6, qreal(44.0));
-  }
-  qreal balloonPenW(const QFontMetrics &fm) {
-    return qMax(qreal(2.0), fm.height() * 0.15);
-  }
-  // Extra margin the wavy, thick-stroked outline needs beyond the text
-  // centerline.
-  int balloonOver(const QFontMetrics &fm) {
-    return int(std::ceil(balloonWaveAmp(fm) + balloonPenW(fm) / 2.0)) + 1;
+  // The original's balloon geometry is in twips (balloon.cpp #defines),
+  // device-fixed like the 12pt font: XBORDER=100, YBORDER=40,
+  // TOPBORDER=-20, wave height 70 / interval 300, pen 28, nimbus 100.
+  // At 96dpi, px = twips/15.
+  int balloonPadX(const QFontMetrics &) { return 7; }
+  int balloonPadY(const QFontMetrics &) { return 3; }
+  int balloonTopPad(const QFontMetrics &) { return 3; }
+  qreal balloonWaveAmp(const QFontMetrics &) { return 4.7; }
+  qreal balloonWaveLen(const QFontMetrics &) { return 20.0; }
+  qreal balloonPenW(const QFontMetrics &) { return 1.9; }
+  // Waves (70) fit inside XBORDER (100); only the pen needs extra room.
+  int balloonOver(const QFontMetrics &) { return 2; }
+  // m_lineHeight = tmHeight + leading, leading = -40*reduction for Comic
+  // Sans (fonts.cpp): lines are packed tighter than the font height.
+  int balloonLineH(const QFontMetrics &fm) {
+    return qMax(1, qRound(fm.height() * 0.85));
   }
 
   // Greedy word wrap using the same metric that drawing uses.
@@ -100,10 +90,8 @@ namespace {
   void addWavies(QVector<QPointF> &pts, const QPointF &a, const QPointF &b,
                  qreal amp, qreal interval) {
     const qreal dist = std::hypot(b.x() - a.x(), b.y() - a.y());
-    if (dist < 1.0 || amp <= 0.0 || interval <= 1.0 || dist / interval < 2.0) {
-      pts.append(b);
-      return;
-    }
+    if (dist < 1.0 || amp <= 0.0 || interval <= 1.0 || dist / interval < 2.0)
+      return; // original AddWavies appends nothing; caller adds the corner
     const int iWaves = int(dist / interval);
     const qreal waveLen = dist / iWaves;
     const QPointF unit((b.x() - a.x()) / dist, (b.y() - a.y()) / dist);
@@ -117,7 +105,6 @@ namespace {
       base += inc;
       pts.append((i & 1) ? base : base + extra);
     }
-    pts.append(b);
   }
 
   // Port of CBeta (tension = 5.0, bias = 1.0) from the original spline.cpp. The
@@ -125,7 +112,7 @@ namespace {
   // control points: it rounds off the corners and the wave tips instead of
   // running through them the way Catmull-Rom does. Using the same matrix is
   // what makes the bubble read as the soft Comic Chat cloud.
-  QPainterPath betaClosed(const QVector<QPointF> &cps) {
+  QPainterPath betaSpline(const QVector<QPointF> &cps, bool closed = true) {
     QPainterPath path;
     const int n = cps.size();
     if (n < 3)
@@ -155,15 +142,23 @@ namespace {
       for (int j = 0; j < 4; ++j)
         m[i][j] *= d;
 
-    // GetKnot() for a closed spline (CSpline::GetKnot in the original).
+    // GetKnot() (CSpline::GetKnot in the original). Open splines (after
+    // BreakSpline cuts the tail gap) duplicate end knots, GetDups()=3.
     auto knot = [&](int index) -> QPointF {
-      if (index == 0)
-        return cps[n - 1];
-      if (index == n + 1)
+      if (closed) {
+        if (index == 0)
+          return cps[n - 1];
+        if (index == n + 1)
+          return cps[0];
+        if (index == n + 2)
+          return cps[1];
+        return cps[index - 1];
+      }
+      if (index < 3)
         return cps[0];
-      if (index == n + 2)
-        return cps[1];
-      return cps[index - 1];
+      if (index >= n + 1)
+        return cps[n - 1];
+      return cps[index - 2];
     };
     auto row = [&](int r, const QPointF &k0, const QPointF &k1,
                    const QPointF &k2, const QPointF &k3) -> QPointF {
@@ -173,7 +168,7 @@ namespace {
                             m[r][2] * k2.y() + m[r][3] * k3.y()));
     };
 
-    const int nKnots = n + 3; // CSpline::KnotCount() when closed
+    const int nKnots = closed ? n + 3 : n + 4; // CBeta::KnotCount()
     QPointF k0 = knot(0), k1 = knot(1), k2 = knot(2), k3 = knot(3);
     for (int i = 0;; ++i) {
       const QPointF c0 = row(3, k0, k1, k2, k3);
@@ -206,9 +201,10 @@ namespace {
 
   // Port of GetFilters(): merge line edges into runs so the outline steps only
   // on dramatic indents instead of jittering on every line.
-  QVector<HRun> makeRuns(const QVector<int> &edge, bool left, int lineH) {
-    const int t1 = -qRound(lineH * 0.41);
-    const int t2 = qRound(lineH * 0.41);
+  QVector<HRun> makeRuns(const QVector<int> &edge, bool left, int) {
+    // GetFilters(): THRESH1=-70, THRESH2=70 twips = 4.67px at 96dpi.
+    const int t1 = -5;
+    const int t2 = 5;
     QVector<HRun> runs;
     runs.append({edge[0], 0, 0});
     for (int i = 1; i < edge.size(); ++i) {
@@ -251,7 +247,7 @@ namespace {
 void Balloon::build(const QRect &box) {
   const bool italic = (kind == BalloonKind::Whisper);
   const QFontMetrics fm(comicFont(italic));
-  const int lineH = qMax(1, fm.height());
+  const int lineH = balloonLineH(fm);
   const int padX = balloonPadX(fm);
   const int padY = balloonPadY(fm);
   const int topPad = balloonTopPad(fm);
@@ -288,7 +284,7 @@ void Balloon::build(const QRect &box) {
 QSize Balloon::measure(const QRect &freeRect) const {
   const bool italic = (kind == BalloonKind::Whisper);
   const QFontMetrics fm(comicFont(italic));
-  const int lineH = qMax(1, fm.height());
+  const int lineH = balloonLineH(fm);
   const int padX = balloonPadX(fm);
   const int padY = balloonPadY(fm);
   const int topPad = balloonTopPad(fm);
@@ -308,10 +304,29 @@ QSize Balloon::measure(const QRect &freeRect) const {
   int maxLineW = 0;
   for (const QString &l : all)
     maxLineW = qMax(maxLineW, fm.horizontalAdvance(l));
-  const int textW = qMax(tw, maxLineW);
+  const int textW = qMax(16, maxLineW); // cloud hugs the widest line
   const int outerW = textW + 2 * padX + 2 * over;
   const int outerH = all.size() * lineH + topPad + padY + 2 * over;
   return QSize(qMin(freeRect.width(), outerW), qMin(freeRect.height(), outerH));
+}
+
+int Balloon::textLengthPx() const {
+  const QFontMetrics fm(comicFont(kind == BalloonKind::Whisper));
+  return fm.horizontalAdvance(text.toUpper());
+}
+
+int Balloon::lineHeightPx() const {
+  const QFontMetrics fm(comicFont(kind == BalloonKind::Whisper));
+  return balloonLineH(fm);
+}
+
+int Balloon::widestWordPx() const {
+  const QFontMetrics fm(comicFont(kind == BalloonKind::Whisper));
+  int widest = 0;
+  for (const QString &w :
+       text.toUpper().split(QLatin1Char(' '), Qt::SkipEmptyParts))
+    widest = qMax(widest, fm.horizontalAdvance(w));
+  return widest;
 }
 
 void Balloon::layout(const QRect &slot, const QRect &spriteRect,
@@ -321,11 +336,10 @@ void Balloon::layout(const QRect &slot, const QRect &spriteRect,
               ? QPoint(sprite.center().x(), sprite.top() + sprite.height() / 4)
               : facePt;
 
+  // Panel layout already chose x (overlapping the speaker's arrowX, or the
+  // free-rect left edge for action boxes); keep it.
   const QSize s = measure(slot);
-  const int left = slot.left() + 2;
-  const int right = qMax(left, slot.left() + slot.width() - 2 - s.width());
-  const int x = qBound(left, faceP.x() - s.width() / 2, right);
-  rect = QRect(x, slot.top(), s.width(), s.height());
+  rect = QRect(slot.left(), slot.top(), s.width(), s.height());
   build(rect);
 }
 
@@ -343,177 +357,204 @@ void Balloon::paint(QPainter *p) const {
 
   p->setFont(comicFont(isWhisper));
   const QFontMetrics fm(comicFont(isWhisper));
-  const qreal amp = balloonWaveAmp(fm);
-  const qreal wl = balloonWaveLen(fm);
-  const qreal penW = balloonPenW(fm);
-  const int padX = balloonPadX(fm);
-  const int over = balloonOver(fm);
-  const int topPad = balloonTopPad(fm);
-  const int lineH = qMax(1, fm.height());
+  const int lineH = balloonLineH(fm);
+  const int n = qMin(m_lines.size(), m_lineRects.size());
 
-  QColor fill = Qt::white;
-  if (isWhisper)
-    fill = QColor(255, 255, 200);
+  // Original geometry is in twips (MM_TWIPS, balloon.cpp #defines);
+  // px = twips/15 at 96dpi, device-fixed like the 12pt font.
+  constexpr qreal tw = 1.0 / 15.0;
+  const qreal penW = 28 * tw;        // m_pen
+  const qreal xBorder = 100 * tw;    // XBORDER
+  const qreal yBorder = 40 * tw;     // YBORDER
+  const qreal topBorder = -20 * tw;  // TOPBORDER
+  const qreal baseAdd = 40 * tw;     // 30 * (240/180), fonts.cpp
+  const qreal waveH = 70 * tw;       // HWAVEHEIGHT/VWAVEHEIGHT
+  const qreal waveInterval = 300 * tw;
 
-  if (isAction) {
-    // "Action" bubbles are plain rectangles (the original CBWoodringBox).
-    const QRectF r =
-        QRectF(rect).adjusted(penW / 2, penW / 2, -penW / 2, -penW / 2);
-    p->setPen(
-        QPen(Qt::black, penW, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+  const QColor fill = Qt::white; // original always fills white, whisper too
+
+  if (n > 0 && isAction) {
+    // CBWoodringBox: plain rectangle XBOXDELTA/YBOXDELTA around text bbox.
+    qreal l = 1e9, r = -1e9;
+    for (int i = 0; i < n; ++i) {
+      l = qMin(l, qreal(rect.left() + m_lineRects[i].left()));
+      r = qMax(r, qreal(rect.left() + m_lineRects[i].right() + 1));
+    }
+    const qreal top = rect.top() + m_lineRects[0].top() - 50 * tw;
+    const qreal bottom = rect.top() + m_lineRects[n - 1].top() + lineH + 50 * tw;
+    p->setPen(QPen(Qt::black, penW, Qt::SolidLine, Qt::RoundCap,
+                   Qt::RoundJoin));
     p->setBrush(fill);
-    p->drawRect(r);
-  } else {
-    // Build the closed outline that hugs the ragged text edges, then insert the
-    // tail into it — a port of CreateBalloonSpline() + AddArrow().
-    const int n = qMin(m_lines.size(), m_lineRects.size());
-    if (n > 0) {
-      QVector<int> leftEdge(n), rightEdge(n);
-      for (int i = 0; i < n; ++i) {
-        leftEdge[i] = rect.left() + m_lineRects[i].left() - padX;
-        rightEdge[i] = rect.left() + m_lineRects[i].right() + padX;
+    p->drawRect(QRectF(l - 90 * tw, top, (r - l) + 180 * tw, bottom - top));
+  } else if (n > 0) {
+    // Faithful port of CreateBalloonSpline() + GetFilters() +
+    // PermuteFilters() (balloon.cpp:466-545, 1700-1735): control points
+    // are the corners of the tightly-binding ragged text box, offset by
+    // XBORDER/YBORDER with the PermuteFilters y adjustments, wavies
+    // (70/300 twips) sprinkled along long edges, closed CBeta spline
+    // (tension 5, bias 1, spline.cpp:65).
+    QVector<int> lineLeft(n), lineRight(n);
+    for (int i = 0; i < n; ++i) {
+      lineLeft[i] = rect.left() + m_lineRects[i].left();
+      lineRight[i] = rect.left() + m_lineRects[i].right() + 1;
+    }
+    const qreal top0 = rect.top() + m_lineRects[0].top();
+    auto lineY = [&](int i) { return top0 + i * lineH; };
+
+    struct Filter {
+      int start, end;
+      qreal x, y;
+    };
+    auto filters = [&](bool left) {
+      const QVector<HRun> runs =
+          makeRuns(left ? lineLeft : lineRight, left, lineH);
+      QVector<Filter> out;
+      qreal lastX = left ? 1e9 : -1e9;
+      for (int i = 0; i < runs.size(); ++i) {
+        Filter f{runs[i].start, runs[i].end,
+                 runs[i].x + (left ? -xBorder : xBorder), 0};
+        if (i == 0)
+          f.y = lineY(0) - (topBorder + yBorder); // +m_topOffset (0)
+        else if (left ? (f.x < lastX) : (f.x > lastX))
+          f.y = lineY(f.start) - yBorder; // extends outward
+        else
+          f.y = lineY(f.start) + yBorder + baseAdd; // indents
+        lastX = f.x;
+        out.append(f);
       }
-      const qreal topY = rect.top() + over;
-      const qreal bottomY = rect.bottom() - over;
-      auto lineTop = [&](int i) {
-        return qreal(rect.top() + over + topPad + i * lineH);
-      };
-      QVector<QPointF> pts;
-      auto wavy = [&](qreal x, qreal y) {
-        const QPointF to(x, y);
-        if (pts.isEmpty()) {
-          pts.append(to);
-          return;
+      return out;
+    };
+    const QVector<Filter> lf = filters(true);
+    const QVector<Filter> rf = filters(false);
+    const qreal finalY = lineY(n) + 60 * tw; // PermuteFilters return
+
+    QVector<QPointF> pts;
+    auto addPt = [&](const QPointF &pt) {
+      if (!pts.isEmpty() && (pt - pts.last()).manhattanLength() < 0.01)
+        return;
+      pts.append(pt);
+    };
+    // Left filters, top to bottom.
+    for (int i = 0; i < lf.size(); ++i) {
+      const QPointF thisPt(lf[i].x, lf[i].y);
+      if (i > 0)
+        addWavies(pts, pts.last(), thisPt, waveH, waveInterval);
+      addPt(thisPt);
+      const QPointF nextPt(lf[i].x,
+                           i == lf.size() - 1 ? finalY : lf[i + 1].y);
+      addWavies(pts, pts.last(), nextPt, waveH, waveInterval);
+      addPt(nextPt);
+    }
+    // Right filters, bottom to top.
+    qreal lastY = finalY;
+    for (int i = rf.size() - 1; i >= 0; --i) {
+      const QPointF thisPt(rf[i].x, lastY);
+      addWavies(pts, pts.last(), thisPt, waveH, waveInterval);
+      addPt(thisPt);
+      const QPointF nextPt(rf[i].x, rf[i].y);
+      lastY = rf[i].y;
+      addWavies(pts, pts.last(), nextPt, waveH, waveInterval);
+      addPt(nextPt);
+    }
+    addWavies(pts, pts.last(), pts.first(), waveH, waveInterval);
+
+    const bool wantTail = !isThink && !sprite.isNull() && sprite.width() > 0;
+    QPainterPath path;
+    if (!wantTail) {
+      path = betaSpline(pts, true);
+    } else {
+      // AddArrow() + BreakSpline(): gap of 2*80 twips cut into the bottom
+      // edge at xbreak (clamped to the bottom line span, SMALLDELTA=150),
+      // tip at (arrowX, bodyTop+200), 45-degree clamp by moving xbreak,
+      // MINTAILHEIGHT=100. Tail sides are CArc segments, altitude 5% of
+      // tail length (balloon.cpp:1513-1535, traj.cpp CArc).
+      qreal xb = qBound(lineLeft[n - 1] + 150 * tw, qreal(faceP.x()),
+                        lineRight[n - 1] - 150 * tw);
+      const qreal bottomY = finalY;
+      qreal tipY = sprite.top() - 200 * tw;
+      if (tipY - bottomY < 100 * tw)
+        tipY = bottomY + 100 * tw;
+      const qreal dy = tipY - bottomY;
+      if (std::abs(faceP.x() - xb) > dy)
+        xb = faceP.x() - (faceP.x() > xb ? dy : -dy);
+      const qreal halfGap = 80 * tw;
+      const QPointF gapL(xb - halfGap, bottomY), gapR(xb + halfGap, bottomY);
+      const QPointF tip(faceP.x(), tipY);
+
+      // Cut the gap into the bottom edge and insert the tip (repeated so
+      // the approximating beta spline comes to a point at the tip and
+      // smooths the lips into the bottom outline, as BreakSpline's
+      // closest-point lips do in the original).
+      QVector<QPointF> cut;
+      for (const QPointF &pt : pts) {
+        if (std::abs(pt.y() - bottomY) < 0.01 && pt.x() > gapL.x() &&
+            pt.x() < gapR.x())
+          continue;
+        cut.append(pt);
+      }
+      int insertAt = cut.size();
+      for (int i = 0; i < cut.size(); ++i)
+        if (std::abs(cut[i].y() - bottomY) < 0.01 && cut[i].x() >= gapR.x()) {
+          insertAt = i;
+          break;
         }
-        if (std::abs(to.x() - pts.last().x()) <= 0.01 &&
-            std::abs(to.y() - pts.last().y()) <= 0.01)
-          return;
-        addWavies(pts, pts.last(), to, amp, wl);
-      };
+      cut.insert(insertAt, gapR);
+      cut.insert(insertAt, tip);
+      cut.insert(insertAt, tip);
+      cut.insert(insertAt, tip);
+      cut.insert(insertAt, gapL);
+      path = betaSpline(cut, true);
+    }
 
-      const QVector<HRun> lr = makeRuns(leftEdge, true, lineH);
-      const QVector<HRun> rr = makeRuns(rightEdge, false, lineH);
-      const qreal bLeft = leftEdge[n - 1];
-      const qreal bRight = rightEdge[n - 1];
-
-      // The tail is an opening cut into the bottom edge (the original's
-      // BreakSpline()): the outline runs from one lip of the gap, all the way
-      // around the balloon, to the other lip, then out to the tail point. That
-      // keeps the point sharp and leaves no line across the base of the tail.
-      const bool wantTail = !isThink && !sprite.isNull() && sprite.width() > 0;
-      qreal gapLeft = bLeft, gapRight = bRight;
-      QPointF tip;
-      if (wantTail) {
-        const qreal span = qMax(qreal(1.0), bRight - bLeft);
-        const qreal xb =
-            qBound(bLeft + span * 0.15, qreal(faceP.x()), bRight - span * 0.15);
-        // Original gap width = 80 units against a ~187-unit line height.
-        const qreal halfGap = qMax(qreal(3.0), lineH * 0.43);
-        gapLeft = qMax(bLeft, xb - halfGap);
-        gapRight = qMin(bRight, xb + halfGap);
-
-        // Aim at the speaker's face, clamped to 45 degrees, with the original
-        // MINTAILHEIGHT minimum.
-        qreal dx = faceP.x() - xb;
-        qreal dy = faceP.y() - bottomY;
-        if (dy < lineH * 0.53)
-          dy = lineH * 0.53;
-        if (std::abs(dx) > std::abs(dy))
-          dx = (dx < 0 ? -1.0 : 1.0) * std::abs(dy);
-        tip = QPointF(xb + dx, bottomY + dy);
-      }
-
-      // Start at the right lip of the gap (or the bottom-right corner).
-      wavy(wantTail ? gapRight : bRight, bottomY);
-      if (wantTail)
-        wavy(bRight, bottomY);
-
-      // Right side, bottom to top.
-      for (int k = rr.size() - 1; k >= 0; --k) {
-        const qreal x = rr[k].x;
-        if (k == rr.size() - 1)
-          wavy(x, bottomY);
-        else
-          wavy(x, lineTop(rr[k + 1].start));
-        const qreal ty = (k == 0) ? topY : lineTop(rr[k].start);
-        wavy(x, ty);
-      }
-
-      // Across the top, then down the left side.
-      wavy(lr[0].x, topY);
-      for (int k = 0; k < lr.size(); ++k) {
-        const qreal x = lr[k].x;
-        if (k == 0)
-          wavy(x, topY);
-        else
-          wavy(x, lineTop(lr[k].start));
-        const qreal by =
-            (k == lr.size() - 1) ? bottomY : lineTop(lr[k + 1].start);
-        wavy(x, by);
-      }
-
-      if (wantTail) {
-        wavy(gapLeft, bottomY);
-        // Repeat the tip so the approximating beta-spline comes to a point.
-        pts.append(tip);
-        pts.append(tip);
-        pts.append(tip);
-      } else {
-        wavy(bLeft, bottomY);
-      }
-
-      // Close back to the first point — AddWavies(pts[last], pts[0]) in the
-      // original.
-      wavy(pts.first().x(), pts.first().y());
-
-      // A closed beta-spline supplies its own closing segment, so drop the
-      // repeated first point (but keep intentional duplicates such as the
-      // tail).
-      if (pts.size() > 1 && std::abs(pts.first().x() - pts.last().x()) < 0.01 &&
-          std::abs(pts.first().y() - pts.last().y()) < 0.01)
-        pts.removeLast();
-
-      const QPainterPath path = betaClosed(pts);
-      if (isWhisper) {
-        // Original whisper: thick white nimbus under a dashed black outline.
-        p->setPen(QPen(Qt::white, penW * 3.5, Qt::SolidLine, Qt::RoundCap,
-                       Qt::RoundJoin));
-        p->setBrush(fill);
-        p->drawPath(path);
-        p->setPen(
-            QPen(Qt::black, penW, Qt::DashLine, Qt::RoundCap, Qt::RoundJoin));
-        p->setBrush(Qt::NoBrush);
-        p->drawPath(path);
-      } else {
-        p->setPen(
-            QPen(Qt::black, penW, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-        p->setBrush(fill);
-        p->drawPath(path);
-      }
+    if (isWhisper) {
+      // Nimbus pen 100 twips white, then dashed pen: dashArray {100,100}.
+      p->setPen(QPen(Qt::white, 100 * tw, Qt::SolidLine, Qt::RoundCap,
+                     Qt::RoundJoin));
+      p->setBrush(fill);
+      p->drawPath(path);
+      QPen dash(Qt::black, penW, Qt::CustomDashLine, Qt::RoundCap,
+                Qt::RoundJoin);
+      dash.setDashPattern({100 * tw / penW, 100 * tw / penW});
+      p->setPen(dash);
+      p->setBrush(Qt::NoBrush);
+      p->drawPath(path);
+    } else {
+      p->setPen(QPen(Qt::black, penW, Qt::SolidLine, Qt::RoundCap,
+                     Qt::RoundJoin));
+      p->setBrush(fill);
+      p->drawPath(path);
     }
   }
 
   if (isThink && !sprite.isNull()) {
-    // Thought bubble "trail": a few little circles drifting toward the head.
-    const QPointF head(faceP);
-    const QPointF bodyTop(sprite.left() + sprite.width() / 2.0,
-                          sprite.top() + 2.0);
-    const bool headAbove = head.y() < rect.top();
-    const QPointF base(rect.center().x(),
-                       headAbove ? qreal(rect.top()) : qreal(rect.bottom()));
-    const qreal d = std::hypot(head.x() - bodyTop.x(), head.y() - bodyTop.y());
-    const int dots = d > 0 ? int(d / 14) + 1 : 2;
-    p->setPen(QPen(Qt::black, 1.5));
-    p->setBrush(Qt::white);
-    for (int i = 1; i <= dots; ++i) {
-      const qreal f = qreal(i) / (dots + 1);
-      const qreal r = i == dots ? 3.0 : 2.5;
-      p->drawEllipse(base + (bodyTop - base) * f, r, r);
-    }
-    for (int i = 1; i <= 3; ++i) {
-      const qreal f = qreal(i) / 4;
-      const qreal r = i == 3 ? 3.0 : 2.0;
-      p->drawEllipse(rect.center() + (head - QPointF(rect.center())) * f, r, r);
+    // CBWoodringThink::Draw(): bubbles from (arrowX, body top + 200) up to
+    // the cloud bottom, BUBBLEHEIGHT=150, INTERBUBBLE=100, widening toward
+    // ENDBUBBLEWIDTH=400 at the cloud end.
+    const qreal bubbleH = 150 * tw;
+    const QPointF tail(faceP.x(), sprite.top() - 200 * tw);
+    const QPointF entry(rect.center().x(), rect.bottom() - 1);
+    const qreal deltaY = tail.y() - entry.y();
+    if (deltaY > 0) {
+      const int nBubbles = int((deltaY + 100 * tw) / (bubbleH + 100 * tw));
+      if (nBubbles > 0) {
+        const qreal spacing =
+            nBubbles > 1 ? (deltaY - bubbleH * nBubbles) / (nBubbles - 1) : 0;
+        QPointF delta = entry - tail;
+        const qreal len = std::hypot(delta.x(), delta.y());
+        const QPointF norm = len > 0 ? delta / len : QPointF(0, -1);
+        QPointF start = tail + norm * (bubbleH / 2);
+        const QPointF increment = norm * (bubbleH + spacing);
+        const qreal widthDelta =
+            nBubbles > 1 ? (400 * tw - bubbleH) / (2 * (nBubbles - 1)) : 0;
+        qreal widthAdj = 0;
+        p->setPen(QPen(Qt::black, penW));
+        p->setBrush(Qt::white);
+        for (int i = 0; i < nBubbles; ++i) {
+          p->drawEllipse(start, bubbleH / 2 + widthAdj, bubbleH / 2);
+          start += increment;
+          widthAdj += widthDelta;
+        }
+      }
     }
   }
 

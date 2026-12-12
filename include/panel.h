@@ -33,10 +33,13 @@ struct ComicPanel {
   QVector<PanelCharacter> characters;
   QVector<Balloon> balloons;
   QVector<BalloonContinuation> leftovers;
-  QSize size = QSize(320, 240);
+  QSize size = QSize(320, 320);
+  bool establishing = false; // first panels: no body zoom-in
+  bool fits = true;          // false if a balloon couldn't fit (break panel)
+  double backdropZoom = 1.0;
 
   bool isEmpty() const { return characters.isEmpty(); }
   bool containsSpeaker(const QString &nick) const;
-  void layout();
+  bool layout();
   QImage render() const;
 };

@@ -508,9 +508,13 @@ RenderedBody AvatarComplex::renderForEmotion(const Emotion &em) {
   int faceIdx = 0;
   double nearestAngle = 3 * M_PI;
   double bestI = 2.0;
+  // Gesture emotions (EM_WAVE etc., >7) live in torsos/bodies, not faces:
+  // original GetBodyFromEmotion(emOpts) falls back to a neutral face.
+  const float faceEmotion = em.emotion > 7.f ? emNeutral() : em.emotion;
+  const float faceIntensity = em.emotion > 7.f ? 0.f : em.intensity;
   for (int i = 0; i < faces.size(); ++i) {
-    const double angle = qAbs(subtractAngles(faces[i].emotion, em.emotion));
-    const double di = qAbs(em.intensity - faces[i].intensity);
+    const double angle = qAbs(subtractAngles(faces[i].emotion, faceEmotion));
+    const double di = qAbs(faceIntensity - faces[i].intensity);
     if (angle < nearestAngle || (angle == nearestAngle && di < bestI)) {
       nearestAngle = angle;
       bestI = di;

@@ -7,6 +7,7 @@
 class QLineEdit;
 class QSpinBox;
 class QComboBox;
+class QCheckBox;
 
 class ConnectDialog : public QDialog {
   Q_OBJECT
@@ -22,4 +23,5 @@ private:
   QLineEdit *m_channel = nullptr;
   QLineEdit *m_nick = nullptr;
   QComboBox *m_avatar = nullptr;
+  QCheckBox *m_tls = nullptr;
 };

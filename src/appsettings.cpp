@@ -17,6 +17,7 @@ void AppSettings::load() {
       s.value(QStringLiteral("backdropName"), backdropName).toString();
   artDirectory = s.value(QStringLiteral("artDirectory"), QString()).toString();
   comicView = s.value(QStringLiteral("comicView"), comicView).toBool();
+  useTls = s.value(QStringLiteral("useTls"), useTls).toBool();
 
   if (artDirectory.isEmpty() || !QDir(artDirectory).exists())
     artDirectory = ArtManager::resolveDefaultArtDir();
@@ -34,4 +35,5 @@ void AppSettings::save() const {
   s.setValue(QStringLiteral("backdropName"), backdropName);
   s.setValue(QStringLiteral("artDirectory"), artDirectory);
   s.setValue(QStringLiteral("comicView"), comicView);
+  s.setValue(QStringLiteral("useTls"), useTls);
 }

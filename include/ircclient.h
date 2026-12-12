@@ -5,7 +5,8 @@
 #include <QHash>
 #include <QObject>
 #include <QString>
-#include <QTcpSocket>
+#include <QSslSocket>
+#include <QSet>
 
 struct ChatUser {
   QString nick;
@@ -27,9 +28,12 @@ class IrcClient : public QObject {
   Q_OBJECT
 public:
   explicit IrcClient(QObject *parent = nullptr);
+  ~IrcClient() override;
 
   void connectToHost(const QString &host, quint16 port, const QString &nick,
-                     const QString &user, const QString &realName);
+                     const QString &user, const QString &realName,
+                     bool useTls = false);
+  bool usesTls() const { return m_useTls; }
   void disconnectFromHost();
   bool isConnected() const;
 
@@ -43,7 +47,9 @@ public:
   QString nick() const { return m_nick; }
   QString currentChannel() const { return m_channel; }
 
-  // Comic Chat CTCP helpers
+  // Comic Chat protocol helpers (plain PRIVMSG "# ..." control messages,
+  // not CTCP). announceBackdrop is the explicit operator "sync backdrop"
+  // action only; it must not be sent on join or on local backdrop change.
   void announceAppearance(const QString &target, const QString &avatarName);
   void announceBackdrop(const QString &channel, const QString &backdropName);
 
@@ -78,6 +84,12 @@ signals:
   void userParted(const QString &channel, const QString &nick,
                   const QString &reason);
   void userQuit(const QString &nick, const QString &reason);
+  void userKicked(const QString &channel, const QString &kickee,
+                  const QString &kicker, const QString &reason);
+  // Channel user-mode change, e.g. +o/-v; mode is 'o','h','v','q','a'.
+  void userModeChanged(const QString &channel, const QString &nick, QChar mode,
+                       bool added);
+  void channelModeChanged(const QString &channel, const QString &modes);
   void nickChanged(const QString &oldNick, const QString &newNick);
   void topicChanged(const QString &channel, const QString &topic);
   void namesList(const QString &channel, const QStringList &nicks);
@@ -120,7 +132,13 @@ private:
                            const QStringList &talkTos = {}) const;
   void writeLine(const QString &line);
 
-  QTcpSocket m_socket;
+  QSslSocket m_socket;
+  bool m_useTls = false;
+  bool m_tlsReady = false;
+  QSet<QString> m_comicUsers;      // nicks known to speak Comic Chat
+  QSet<QString> m_profileWanted;   // nicks we sent # GetInfo to
+  int m_nickRetries = 0;
+  bool m_sslFailed = false;
   QByteArray m_buffer;
   QString m_nick;
   QString m_user;

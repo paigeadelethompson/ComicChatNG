@@ -28,6 +28,10 @@ struct Balloon {
 
   // Natural bubble size for the given free area (kept inside it).
   QSize measure(const QRect &freeRect) const;
+  // Original AreaEstimate()/WidestWord() inputs for goal-width choice.
+  int textLengthPx() const;
+  int lineHeightPx() const;
+  int widestWordPx() const;
   void layout(const QRect &slot, const QRect &spriteRect, const QPoint &facePt);
   // Truncate `text` to `box`, filling displayText and rest. True if it split.
   bool fitText(const QRect &box);
