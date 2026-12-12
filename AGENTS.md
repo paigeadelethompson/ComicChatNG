@@ -27,7 +27,10 @@ next to the executable; overridable in View → Options → Settings.
 
 The original Comic Chat behavior is the reference. Key invariants:
 
-- Panels are square, 2 per row. Only speakers and talk-tos are in frame.
+- Panels are square. Panels per row auto-fits on resize (default 3,
+  up to 5; typically 3-4 at normal widths): largest count whose
+  prospective panel width stays >= COMFORTABLEPANELWIDTH (3000 twips),
+  persisted as UnitsWide. Only speakers and talk-tos are in frame.
   Character order/flipping uses the original greedy facing-penalty placement.
 - Bodies are equal height (panel height / 1.9), floor-aligned; zoom-in
   keeps head tops fixed and crops below the floor (close-up), never

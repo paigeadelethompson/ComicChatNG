@@ -36,6 +36,9 @@ protected:
 
 private:
   QSize computeCell(int viewportWidth) const;
+  int prospectivePanelWidth(int nWide, int viewportWidth,
+                            int viewportHeight) const;
+  int fitPanelsWide(int viewportWidth, int viewportHeight) const;
   QSize targetCell() const;
   void relayout();
   void renderTitle();
@@ -47,7 +50,7 @@ private:
   QImage m_titleImage;
   bool m_hasTitle = false;
   QSize m_cell;
-  mutable int m_columns = 3;
+  mutable int m_columns = 3; // DEFAULTPANELPERCOLUMN
   int m_gap = 8;
   int m_margin = 8;
 };

@@ -3,6 +3,8 @@
 #include <QFont>
 #include <QFontMetrics>
 #include <QPainter>
+#include <QSettings>
+#include <QtMath>
 
 PageView::PageView(QWidget *parent) : QWidget(parent) {
   setBackgroundRole(QPalette::Base);
@@ -10,15 +12,58 @@ PageView::PageView(QWidget *parent) : QWidget(parent) {
   setMinimumSize(400, 300);
 }
 
+namespace {
+// Original constants (twips, 15 twips/px at 96dpi): COMFORTABLEPANELWIDTH
+// 3000 (pageview.cpp), MINUNITPANELWIDTH 2300 (panel.h), interstice 144
+// (panel.cpp), SCROLLWIDTH 16px, DEFAULTPANELPERCOLUMN 3 (defines.h).
+constexpr int kComfortablePx = 3000 / 15; // 200
+constexpr int kMinPanelPx = 2300 / 15;    // 153
+constexpr int kScrollPx = 16;
+} // namespace
+
+int PageView::prospectivePanelWidth(int nWide, int viewportWidth,
+                                    int viewportHeight) const {
+  // Port of CPageView::GetProspectivePanelWidth.
+  const int xWidth = viewportWidth - kScrollPx;
+  int goal = (xWidth + m_gap * (1 - nWide)) / nWide;
+  if (viewportHeight > 0 && goal > 0) {
+    // Reduce so an integral number of panels fit height-wise.
+    const int nHigh =
+        qMax(1, qCeil(double(viewportHeight + m_gap) / (goal + m_gap)));
+    const int goalHeight = (viewportHeight + m_gap * (1 - nHigh)) / nHigh;
+    goal = qMin(goal, goalHeight);
+  }
+  return goal;
+}
+
+int PageView::fitPanelsWide(int viewportWidth, int viewportHeight) const {
+  // Port of CPageView::FitPanelsWide: largest count 1..5 whose prospective
+  // panel width stays comfortable; typically 3-4 at normal window widths.
+  int best = 1;
+  for (int n = 1; n <= 5; ++n) {
+    if (prospectivePanelWidth(n, viewportWidth, viewportHeight) >=
+        kComfortablePx)
+      best = n;
+    else
+      break;
+  }
+  return best;
+}
+
 QSize PageView::computeCell(int viewportWidth) const {
-  // Original: panels are square (SetPanelsWide sets height = width) and
-  // default to 2 per row (CUnitPanelPage::m_panelsPerRow = 2), separated
-  // by the 144-unit interstice.
-  const int avail = qMax(120, viewportWidth - 8);
-  const int cols = avail < 440 ? 1 : 2;
-  m_columns = cols;
-  const int cellW = qMax(150, (avail - 8 - (cols - 1) * m_gap) / cols);
-  return QSize(cellW, cellW);
+  const int viewportHeight =
+      parentWidget() ? parentWidget()->height() : 0;
+  const int cols = fitPanelsWide(viewportWidth, viewportHeight);
+  if (cols != m_columns) {
+    m_columns = cols;
+    // Persist like the original UnitsWide registry value.
+    QSettings s(QStringLiteral("ComicChatNG"), QStringLiteral("ComicChatNG"));
+    s.setValue(QStringLiteral("UnitsWide"), cols);
+  }
+  const int cellW = qMax(
+      kMinPanelPx,
+      prospectivePanelWidth(cols, viewportWidth, viewportHeight));
+  return QSize(cellW, cellW); // square: SetPanelsWide sets height = width
 }
 
 QSize PageView::targetCell() const {
