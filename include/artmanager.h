@@ -38,6 +38,8 @@ private:
   QString m_artDir;
   QStringList m_avatarNames;
   QStringList m_backdropNames;
+  QHash<QString, QString> m_avatarPaths;
+  QHash<QString, QString> m_backdropPaths;
   QHash<QString, std::shared_ptr<Avatar>> m_avatars;
   QHash<QString, std::shared_ptr<Backdrop>> m_backdrops;
   int m_nextAvatarIndex = 0;

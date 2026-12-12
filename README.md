@@ -6,7 +6,7 @@ and emoticons — just like the original client.
 
 ![Screenshot](screenshot/comicchatng.svg)
 
-All 25 characters:
+All 31 characters:
 
 ![All characters](screenshot/all-characters.svg)
 

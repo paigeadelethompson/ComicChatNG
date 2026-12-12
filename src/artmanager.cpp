@@ -12,6 +12,8 @@ void ArtManager::setArtDirectory(const QString &dir) {
   m_artDir = dir;
   m_avatarNames.clear();
   m_backdropNames.clear();
+  m_avatarPaths.clear();
+  m_backdropPaths.clear();
   m_avatars.clear();
   m_backdrops.clear();
   m_nextAvatarIndex = 0;
@@ -20,22 +22,48 @@ void ArtManager::setArtDirectory(const QString &dir) {
 bool ArtManager::scan() {
   m_avatarNames.clear();
   m_backdropNames.clear();
+  m_avatarPaths.clear();
+  m_backdropPaths.clear();
 
-  QDir dir(m_artDir);
-  if (!dir.exists())
+  // Primary art dir (comicart) plus the artpack1 expansion pack, which
+  // sits next to it (../artpack1) or inside it. First dir wins on
+  // duplicate names, so comicart beats artpack1.
+  const QDir primary(m_artDir);
+  const QStringList dirs = {
+      m_artDir,
+      primary.filePath(QStringLiteral("../artpack1")),
+      primary.filePath(QStringLiteral("artpack1")),
+  };
+  bool any = false;
+  for (const QString &dirPath : dirs) {
+    QDir dir(dirPath);
+    if (!dir.exists())
+      continue;
+    any = true;
+    const QFileInfoList avbs =
+        dir.entryInfoList({QStringLiteral("*.avb")}, QDir::Files, QDir::Name);
+    for (const QFileInfo &fi : avbs) {
+      const QString key = fi.completeBaseName().toLower();
+      if (m_avatarPaths.contains(key))
+        continue;
+      m_avatarPaths.insert(key, fi.absoluteFilePath());
+      m_avatarNames.append(fi.completeBaseName());
+    }
+    const QFileInfoList bgbs =
+        dir.entryInfoList({QStringLiteral("*.bgb"), QStringLiteral("*.bmp")},
+                          QDir::Files, QDir::Name);
+    for (const QFileInfo &fi : bgbs) {
+      const QString key = fi.completeBaseName().toLower();
+      if (m_backdropPaths.contains(key))
+        continue;
+      m_backdropPaths.insert(key, fi.absoluteFilePath());
+      m_backdropNames.append(fi.completeBaseName());
+    }
+  }
+  if (!any)
     return false;
-
-  const QFileInfoList avbs =
-      dir.entryInfoList({QStringLiteral("*.avb")}, QDir::Files, QDir::Name);
-  for (const QFileInfo &fi : avbs)
-    m_avatarNames.append(fi.completeBaseName());
-
-  const QFileInfoList bgbs =
-      dir.entryInfoList({QStringLiteral("*.bgb"), QStringLiteral("*.bmp")},
-                        QDir::Files, QDir::Name);
-  for (const QFileInfo &fi : bgbs)
-    m_backdropNames.append(fi.completeBaseName());
-
+  m_avatarNames.sort(Qt::CaseInsensitive);
+  m_backdropNames.sort(Qt::CaseInsensitive);
   return hasArt();
 }
 
@@ -56,8 +84,9 @@ Avatar *ArtManager::avatar(const QString &name) {
     }
   }
 
-  const QString path =
-      QDir(m_artDir).filePath(fileBase + QStringLiteral(".avb"));
+  QString path = m_avatarPaths.value(key);
+  if (path.isEmpty())
+    path = QDir(m_artDir).filePath(fileBase + QStringLiteral(".avb"));
   if (!QFileInfo::exists(path))
     return nullptr;
 
@@ -93,9 +122,12 @@ Backdrop *ArtManager::backdrop(const QString &name) {
   }
 
   QDir dir(m_artDir);
-  QString path = dir.filePath(fileBase + QStringLiteral(".bgb"));
-  if (!QFileInfo::exists(path))
-    path = dir.filePath(fileBase + QStringLiteral(".bmp"));
+  QString path = m_backdropPaths.value(key);
+  if (path.isEmpty()) {
+    path = dir.filePath(fileBase + QStringLiteral(".bgb"));
+    if (!QFileInfo::exists(path))
+      path = dir.filePath(fileBase + QStringLiteral(".bmp"));
+  }
   if (!QFileInfo::exists(path))
     return nullptr;
 
