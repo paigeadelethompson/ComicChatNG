@@ -4,11 +4,11 @@ A Qt6 reimplementation of Microsoft Comic Chat 2.5. It connects to a chat server
 and renders conversation as comic-strip panels with characters, speech balloons,
 and emoticons — just like the original client.
 
-![Screenshot](screenshot/comicchatng.png)
+![Screenshot](screenshot/comicchatng.svg)
 
 All 25 characters:
 
-![All characters](screenshot/all-characters.png)
+![All characters](screenshot/all-characters.svg)
 
 ## Features
 
